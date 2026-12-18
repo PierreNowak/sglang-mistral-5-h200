@@ -40,7 +40,8 @@ class TestGdpArenaZeroSeed(CustomTestCase):
             self.skipTest("CUDA required")
         device = torch.device("cuda")
         # Shared arena storage holding [L, S_live, H, D, V] + [L, S_scr, K, H, D, V].
-        num_layers, s_live, s_scr, k_draft, h, d, v = 2, 4, 3, 4, 2, 8, 8
+        # Slot byte size h*d*v*4 = 4096 matches ADDRESS_GRANULE_BYTES.
+        num_layers, s_live, s_scr, k_draft, h, d, v = 2, 4, 3, 4, 2, 16, 32
         live_elems = num_layers * s_live * h * d * v
         scr_elems = num_layers * s_scr * k_draft * h * d * v
         granule_elems = ADDRESS_GRANULE_BYTES // 4
@@ -229,8 +230,13 @@ class TestGdpPrefillAndInProjOps(CustomTestCase):
             self.assertTrue(torch.equal(z_ref.contiguous(), z_tri))
             self.assertTrue(torch.equal(vkq_ref.contiguous(), vkq_tri))
             self.assertTrue(torch.equal(b_ref.contiguous(), b_tri))
+            self.assertTrue(torch.equal(torch.isnan(a_ref_clamped), torch.isnan(a_tri)))
+            finite = ~torch.isnan(a_ref_clamped)
             self.assertTrue(
-                torch.equal(a_ref_clamped.view(torch.uint16), a_tri.view(torch.uint16))
+                torch.equal(
+                    a_ref_clamped[finite].view(torch.uint16),
+                    a_tri[finite].view(torch.uint16),
+                )
             )
 
         # In-place weight reload via .data.copy_ must take effect immediately.

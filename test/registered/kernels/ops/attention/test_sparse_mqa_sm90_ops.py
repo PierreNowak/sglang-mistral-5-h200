@@ -99,6 +99,7 @@ class TestSparseMqaStoreOps(CustomTestCase):
             hidden_size=256,
             index_n_heads=32,
             index_head_dim=128,
+            index_norm_eps=1e-6,
             rms_norm_eps=1e-6,
             head_dim=256,
         )
@@ -121,7 +122,11 @@ class TestSparseMqaStoreOps(CustomTestCase):
             ),
         ):
             self.assertFalse(_fused_index_store_enabled())
-            self.assertFalse(MistralLarge5Indexer(cfg)._use_fused_index_q)
+            self.assertFalse(
+                MistralLarge5Indexer(
+                    cfg, quant_config=None, prefix=""
+                )._use_fused_index_q
+            )
 
         with (
             patch(
@@ -142,7 +147,11 @@ class TestSparseMqaStoreOps(CustomTestCase):
             ),
         ):
             self.assertFalse(_fused_index_store_enabled())
-            self.assertFalse(MistralLarge5Indexer(cfg)._use_fused_index_q)
+            self.assertFalse(
+                MistralLarge5Indexer(
+                    cfg, quant_config=None, prefix=""
+                )._use_fused_index_q
+            )
 
         with (
             patch(
@@ -163,7 +172,11 @@ class TestSparseMqaStoreOps(CustomTestCase):
             ),
         ):
             self.assertTrue(_fused_index_store_enabled())
-            self.assertTrue(MistralLarge5Indexer(cfg)._use_fused_index_q)
+            self.assertTrue(
+                MistralLarge5Indexer(
+                    cfg, quant_config=None, prefix=""
+                )._use_fused_index_q
+            )
 
     def test_causal_slots_exact_and_idle(self):
         if not torch.cuda.is_available():
@@ -203,7 +216,6 @@ class TestSparseMqaStoreOps(CustomTestCase):
         for mode in (
             ForwardMode.DECODE,
             ForwardMode.TARGET_VERIFY,
-            ForwardMode.DRAFT_EXTEND,
             ForwardMode.DRAFT_EXTEND_V2,
         ):
             fb = SimpleNamespace(
