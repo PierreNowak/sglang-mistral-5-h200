@@ -2951,6 +2951,9 @@ class Envs:
     SGLANG_OPT_NEMOTRON_SHORTCUT_TINY_GEMM = EnvBool(True)
     SGLANG_OPT_GDP_FUSED_VERIFY_SEED = EnvBool(True)
     SGLANG_OPT_GDP_ARENA_ZERO_SEED = EnvBool(True)
+    SGLANG_OPT_GDP_CPU_CU_SEQLENS = EnvBool(True)
+    SGLANG_OPT_GDP_FUSED_PREFILL_PREP = EnvBool(True)
+    SGLANG_OPT_GDP_FUSED_IN_PROJ_SPLIT = EnvBool(True)
 
     # ===================================================================
     # Symmetric memory

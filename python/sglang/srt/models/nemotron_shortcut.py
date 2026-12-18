@@ -296,6 +296,9 @@ class NemotronShortcutGDPMixer(nn.Module):
         self.value_dim = gdp_value_dim(config) // tp_size
         self.conv_dim = gdp_conv_dim(config) // tp_size
         self.g_clamp_value = config.gdp_g_clamp_value
+        self._use_fused_in_proj_split = _sm90_fusion_enabled(
+            envs.SGLANG_OPT_GDP_FUSED_IN_PROJ_SPLIT
+        )
         # in_proj rows: [z, V_0..V_{n-1}, K_0..K_{n-1}, Q, b_0..b_{n-1}, a].
         self.split_sizes = [
             self.value_dim,
@@ -350,12 +353,30 @@ class NemotronShortcutGDPMixer(nn.Module):
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
         projected, _ = self.in_proj(hidden_states)
-        z, mixed_vkq, b, a = projected.split(self.split_sizes, dim=-1)
-        if self.g_clamp_value is not None:
-            a = self._clamp_decay_input(a)
-        core = self.attn(forward_batch, mixed_qkv=mixed_vkq.contiguous(), a=a, b=b)
+        if self._use_fused_in_proj_split and projected.is_cuda:
+            from sglang.kernels.ops.attention.gdp_in_proj_split import (
+                gdp_split_in_proj_triton,
+            )
+
+            z, mixed_vkq, b, a = gdp_split_in_proj_triton(
+                projected,
+                value_dim=self.split_sizes[0],
+                conv_dim=self.split_sizes[1],
+                b_dim=self.split_sizes[2],
+                a_dim=self.split_sizes[3],
+                a_log=self.A_log,
+                dt_bias=self.dt_bias,
+                g_clamp_value=self.g_clamp_value,
+            )
+        else:
+            z, mixed_vkq, b, a = projected.split(self.split_sizes, dim=-1)
+            if self.g_clamp_value is not None:
+                a = self._clamp_decay_input(a)
+            mixed_vkq = mixed_vkq.contiguous()
+            z = z.contiguous()
+        core = self.attn(forward_batch, mixed_qkv=mixed_vkq, a=a, b=b)
         core = core.reshape(-1, self.value_dim)
-        core = self.norm(core, z.contiguous())
+        core = self.norm(core, z)
         out, _ = self.out_proj(core)
         return out
 
