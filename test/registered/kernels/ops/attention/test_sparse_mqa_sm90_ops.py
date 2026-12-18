@@ -10,14 +10,22 @@ import torch
 import torch.nn.functional as F
 from transformers import PretrainedConfig
 
+from sglang.kernels.ops.attention.dsa.sparse_mqa_causal_slots import (
+    sparse_mqa_causal_slots_triton,
+)
 from sglang.kernels.ops.attention.dsa.sparse_mqa_store import (
     quant_and_pad_index_q_triton,
     store_fp8_index_k_triton,
+)
+from sglang.srt.layers.attention.sparse_mqa_backend import (
+    _eager_extend_max_ctx,
+    _fast_topk_enabled,
 )
 from sglang.srt.mem_cache.sparse_mqa_kv_pool import (
     _fused_index_store_enabled,
     _store_fp8_index_k,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.mistral_large_5_indexer import MistralLarge5Indexer
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -156,6 +164,109 @@ class TestSparseMqaStoreOps(CustomTestCase):
         ):
             self.assertTrue(_fused_index_store_enabled())
             self.assertTrue(MistralLarge5Indexer(cfg)._use_fused_index_q)
+
+    def test_causal_slots_exact_and_idle(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required")
+        torch.manual_seed(2)
+        device = torch.device("cuda")
+        req_to_token = torch.arange(8 * 2048, device=device, dtype=torch.int32).view(
+            8, 2048
+        )
+        req_pool_indices = torch.tensor([5, 1, 7], device=device, dtype=torch.int32)
+        requests = torch.tensor([0, 0, 1, 2, 2], device=device, dtype=torch.int32)
+        context_lens = torch.tensor(
+            [1, 17, 128, 512, 2048], device=device, dtype=torch.int32
+        )
+        slots = sparse_mqa_causal_slots_triton(
+            req_to_token, req_pool_indices, requests, context_lens, 2048
+        )
+        self.assertEqual(slots.shape, (5, 2048))
+        for r in range(5):
+            ctx = int(context_lens[r].item())
+            pool_row = int(req_pool_indices[int(requests[r].item())].item())
+            expected = torch.full((2048,), -1, device=device, dtype=torch.int32)
+            expected[:ctx] = req_to_token[pool_row, :ctx]
+            self.assertTrue(torch.equal(slots[r], expected), f"row {r} mismatch")
+
+        empty = sparse_mqa_causal_slots_triton(
+            req_to_token,
+            req_pool_indices,
+            torch.empty((0,), device=device, dtype=torch.int32),
+            torch.empty((0,), device=device, dtype=torch.int32),
+            2048,
+        )
+        self.assertEqual(empty.shape, (0, 2048))
+
+    def test_eager_extend_max_ctx_upper_bounds_and_gates(self):
+        # Decode / target verify / draft extend must never crop score_width.
+        for mode in (
+            ForwardMode.DECODE,
+            ForwardMode.TARGET_VERIFY,
+            ForwardMode.DRAFT_EXTEND,
+            ForwardMode.DRAFT_EXTEND_V2,
+        ):
+            fb = SimpleNamespace(
+                forward_mode=mode,
+                batch_size=2,
+                seq_lens_cpu=torch.tensor([127, 127]),
+                extend_seq_lens_cpu=[4, 4],
+                extend_prefix_lens_cpu=[123, 123],
+            )
+            self.assertIsNone(_eager_extend_max_ctx(fb))
+
+        # Non-speculative EXTEND uses seq_lens_cpu or prefix + extend.
+        fb_seq = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=2,
+            seq_lens_cpu=torch.tensor([256, 1024]),
+            extend_seq_lens_cpu=None,
+            extend_prefix_lens_cpu=None,
+        )
+        self.assertEqual(_eager_extend_max_ctx(fb_seq), 1024)
+
+        fb_pref = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=2,
+            seq_lens_cpu=None,
+            extend_seq_lens_cpu=[128, 512],
+            extend_prefix_lens_cpu=[1024, 256],
+        )
+        self.assertEqual(_eager_extend_max_ctx(fb_pref), 1152)
+
+        # Missing prefix_lens must NOT fall back to extend_seq_lens_cpu alone.
+        fb_missing_prefix = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=2,
+            seq_lens_cpu=None,
+            extend_seq_lens_cpu=[128, 512],
+            extend_prefix_lens_cpu=None,
+        )
+        self.assertIsNone(_eager_extend_max_ctx(fb_missing_prefix))
+
+        with (
+            patch(
+                "sglang.srt.layers.attention.sparse_mqa_backend.get_platform",
+                return_value=SimpleNamespace(is_sm90=True),
+            ),
+            patch(
+                "sglang.srt.layers.attention.sparse_mqa_backend.batch_invariant_or_deterministic",
+                return_value=True,
+            ),
+        ):
+            self.assertFalse(_fast_topk_enabled())
+
+        with (
+            patch(
+                "sglang.srt.layers.attention.sparse_mqa_backend.get_platform",
+                return_value=SimpleNamespace(is_sm90=True),
+            ),
+            patch(
+                "sglang.srt.layers.attention.sparse_mqa_backend.batch_invariant_or_deterministic",
+                return_value=False,
+            ),
+        ):
+            self.assertTrue(_fast_topk_enabled())
 
 
 if __name__ == "__main__":
