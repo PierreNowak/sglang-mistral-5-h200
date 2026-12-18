@@ -43,11 +43,15 @@ from sglang.srt.configs.nemotron_shortcut import (
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
+    can_use_dp_reduce_scatter,
     dp_gather_replicate,
+    dp_reduce_scatter_tensor,
     dp_scatter,
     get_global_dp_buffer,
+    get_global_dp_buffer_len,
     get_local_dp_buffer,
     is_dp_attention_enabled,
+    world_dp_gather_enabled,
 )
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
@@ -59,7 +63,7 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.topk import TopK
+from sglang.srt.layers.moe.topk import StandardTopKOutput, TopK
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     get_moe_a2a_backend,
@@ -261,12 +265,15 @@ class NemotronShortcutMLP(nn.Module):
             prefix=add_prefix("down_proj", prefix),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, *, skip_all_reduce: bool = False
+    ) -> torch.Tensor:
         x, _ = self.up_proj(x)
         x, _ = self.down_proj(
             clamped_relu2(
                 x, self.clamp_value, use_triton=self._use_triton_clamped_relu2
-            )
+            ),
+            skip_all_reduce=skip_all_reduce,
         )
         return x
 
@@ -693,30 +700,189 @@ class NemotronShortcutMoE(nn.Module):
             prefix=add_prefix("fc1_latent_proj", prefix),
         )
         self.fc2_norm = RMSNorm(config.moe_latent_size, eps=config.rms_norm_eps)
-        self.fc2_latent_proj = ReplicatedLinear(
-            config.moe_latent_size,
-            config.hidden_size,
-            bias=False,
-            quant_config=quant_config,
-            prefix=add_prefix("fc2_latent_proj", prefix),
+        parallel = get_parallel()
+        self.moe_latent_size = config.moe_latent_size
+        self.top_k = config.num_experts_per_tok
+        # Each rank's experts give a partial latent sum, reduced before fc2_norm.
+        self.reduce_routed = parallel.tp_size > 1
+        # The experts and shared expert span the whole TP group, so under
+        # attention DP every DP rank's tokens are gathered around them.
+        self.gather_tokens = parallel.attn_dp_size > 1
+        self._use_latent_dp_moe = (
+            self.gather_tokens
+            and _sm90_fusion_enabled(envs.SGLANG_OPT_NEMOTRON_SHORTCUT_LATENT_DP_MOE)
+            and parallel.attn_cp_size == 1
         )
+        fc2_group = "attn_tp" if self._use_latent_dp_moe else None
+        fc2_tp_size = (
+            parallel.attn_tp_size if self._use_latent_dp_moe else parallel.tp_size
+        )
+        self._fc2_tp_rank = (
+            parallel.attn_tp_rank if self._use_latent_dp_moe else parallel.tp_rank
+        )
+        self._use_row_parallel_fc2 = (
+            _sm90_fusion_enabled(envs.SGLANG_OPT_NEMOTRON_SHORTCUT_ROW_PARALLEL_FC2)
+            and fc2_tp_size > 1
+            and config.moe_latent_size % fc2_tp_size == 0
+        )
+        if self._use_row_parallel_fc2:
+            self.fc2_latent_proj = RowParallelLinear(
+                input_size=config.moe_latent_size,
+                output_size=config.hidden_size,
+                bias=False,
+                quant_config=quant_config,
+                parallel_group=fc2_group,
+                use_dp_attention_reduce=self._use_latent_dp_moe,
+                input_is_parallel=False,
+                reduce_results=False,
+                prefix=add_prefix("fc2_latent_proj", prefix),
+            )
+            self._tiny_fc2_latent_max_tokens = (
+                _tiny_latent_gemm_max_tokens(*self.fc2_latent_proj.weight.shape)
+                if _sm90_fusion_enabled(envs.SGLANG_OPT_NEMOTRON_SHORTCUT_TINY_GEMM)
+                and isinstance(
+                    self.fc2_latent_proj.quant_method, UnquantizedLinearMethod
+                )
+                and self.fc2_latent_proj.bias is None
+                and self.fc2_latent_proj.weight.dtype == torch.bfloat16
+                else 0
+            )
+        else:
+            self.fc2_latent_proj = ReplicatedLinear(
+                config.moe_latent_size,
+                config.hidden_size,
+                bias=False,
+                quant_config=quant_config,
+                prefix=add_prefix("fc2_latent_proj", prefix),
+            )
+            self._tiny_fc2_latent_max_tokens = _replicated_bf16_max_tokens(
+                self.fc2_latent_proj
+            )
         self._tiny_fc1_latent_max_tokens = _replicated_bf16_max_tokens(
             self.fc1_latent_proj
         )
-        self._tiny_fc2_latent_max_tokens = _replicated_bf16_max_tokens(
-            self.fc2_latent_proj
-        )
+        # Under latent-DP MoE, shared_experts and fc2_latent_proj shard across
+        # attn_tp instead of the full tp group (2x local weight footprint at
+        # DP=2) so both run locally before a single attn_tp AllReduce.
         self.shared_experts = NemotronShortcutMLP(
             config,
             intermediate_size=config.moe_shared_expert_intermediate_size,
             quant_config=quant_config,
             prefix=add_prefix("shared_experts", prefix),
+            parallel_group=fc2_group,
         )
-        # Each rank's experts give a partial latent sum, reduced before fc2_norm.
-        self.reduce_routed = get_parallel().tp_size > 1
-        # The experts and shared expert span the whole TP group, so under
-        # attention DP every DP rank's tokens are gathered around them.
-        self.gather_tokens = get_parallel().attn_dp_size > 1
+
+    def _run_router(self, routed_input: torch.Tensor) -> torch.Tensor:
+        # Megatron routes in FP32; BF16 operands with FP32 accumulation match it.
+        if (
+            self.tiny_router_gemm_max_tokens > 0
+            and routed_input.is_cuda
+            and routed_input.dtype == torch.bfloat16
+            and 0 < routed_input.shape[0] <= self.tiny_router_gemm_max_tokens
+        ):
+            from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
+
+            return tiny_gemm_bf16(
+                routed_input.contiguous(),
+                self.gate.weight,
+                out_dtype=torch.float32,
+            )
+        return torch.mm(routed_input, self.gate.weight.t(), out_dtype=torch.float32)
+
+    def _run_fc2_and_shared(
+        self,
+        routed: torch.Tensor,
+        shared_input: torch.Tensor,
+        *,
+        skip_all_reduce: bool = False,
+    ) -> torch.Tensor:
+        if routed.shape[0] == 0:
+            return shared_input.new_empty((0, shared_input.shape[1]))
+        normed = self.fc2_norm(routed)
+        if self._use_row_parallel_fc2:
+            if (
+                self._tiny_fc2_latent_max_tokens > 0
+                and normed.is_cuda
+                and normed.dtype == torch.bfloat16
+                and 0 < normed.shape[0] <= self._tiny_fc2_latent_max_tokens
+            ):
+                from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
+
+                k_local = self.fc2_latent_proj.input_size_per_partition
+                start = self._fc2_tp_rank * k_local
+                out_partial = tiny_gemm_bf16(
+                    normed[:, start : start + k_local].contiguous(),
+                    self.fc2_latent_proj.weight,
+                )
+            else:
+                out_partial, _ = self.fc2_latent_proj(normed, skip_all_reduce=True)
+            shared_partial = self.shared_experts(shared_input, skip_all_reduce=True)
+            shared_partial.add_(out_partial)
+            if skip_all_reduce:
+                return shared_partial
+            if self._use_latent_dp_moe:
+                return get_parallel().attn_tp_group.all_reduce(shared_partial)
+            return tensor_model_parallel_all_reduce(shared_partial)
+        out = _replicated_bf16_linear(
+            self.fc2_latent_proj,
+            normed,
+            max_tokens=self._tiny_fc2_latent_max_tokens,
+        )
+        return out + self.shared_experts(shared_input)
+
+    def _forward_latent_dp(
+        self,
+        routed_input: torch.Tensor,
+        shared_input: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        local_rows = routed_input.shape[0]
+        if local_rows > 0:
+            router_logits = self._run_router(routed_input)
+            local_topk = self.topk(routed_input, router_logits)
+            local_weights = local_topk.topk_weights.contiguous()
+            local_ids = local_topk.topk_ids.contiguous()
+            local_latent = _replicated_bf16_linear(
+                self.fc1_latent_proj,
+                routed_input,
+                max_tokens=self._tiny_fc1_latent_max_tokens,
+            ).contiguous()
+        else:
+            local_weights = routed_input.new_empty((0, self.top_k), dtype=torch.float32)
+            local_ids = routed_input.new_empty((0, self.top_k), dtype=torch.int32)
+            local_latent = routed_input.new_empty((0, self.moe_latent_size))
+
+        global_rows = get_global_dp_buffer_len()
+        global_latent = _gather_dp_tensor(local_latent, global_rows, forward_batch)
+        global_weights = _gather_dp_tensor(local_weights, global_rows, forward_batch)
+        global_ids = _gather_dp_tensor(local_ids, global_rows, forward_batch)
+
+        global_routed = self.experts(
+            global_latent,
+            StandardTopKOutput(global_weights, global_ids, global_weights),
+        )
+        local_routed = torch.empty(
+            (local_rows, self.moe_latent_size),
+            dtype=global_routed.dtype,
+            device=global_routed.device,
+        )
+        parallel = get_parallel()
+        if _can_use_max_len_dp_reduce_scatter(
+            forward_batch=forward_batch,
+            global_rows=global_rows,
+            tp_size=parallel.tp_size,
+            reduce_routed=self.reduce_routed,
+        ):
+            dp_reduce_scatter_tensor(local_routed, global_routed)
+        else:
+            if self.reduce_routed:
+                global_routed = tensor_model_parallel_all_reduce(global_routed)
+            dp_scatter(
+                local_tokens=local_routed,
+                global_tokens=global_routed,
+                forward_batch=forward_batch,
+            )
+        return self._run_fc2_and_shared(local_routed, shared_input)
 
     def forward(
         self,
@@ -726,6 +892,8 @@ class NemotronShortcutMoE(nn.Module):
     ) -> torch.Tensor:
         if not self.gather_tokens:
             return self._forward(routed_input, shared_input)
+        if self._use_latent_dp_moe:
+            return self._forward_latent_dp(routed_input, shared_input, forward_batch)
         same_input = shared_input is routed_input
         routed_input = _gather_dp_tokens(routed_input, forward_batch)
         shared_input = (
@@ -741,24 +909,7 @@ class NemotronShortcutMoE(nn.Module):
     def _forward(
         self, routed_input: torch.Tensor, shared_input: torch.Tensor
     ) -> torch.Tensor:
-        # Megatron routes in FP32; BF16 operands with FP32 accumulation match it.
-        if (
-            self.tiny_router_gemm_max_tokens > 0
-            and routed_input.is_cuda
-            and routed_input.dtype == torch.bfloat16
-            and 0 < routed_input.shape[0] <= self.tiny_router_gemm_max_tokens
-        ):
-            from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
-
-            router_logits = tiny_gemm_bf16(
-                routed_input.contiguous(),
-                self.gate.weight,
-                out_dtype=torch.float32,
-            )
-        else:
-            router_logits = torch.mm(
-                routed_input, self.gate.weight.t(), out_dtype=torch.float32
-            )
+        router_logits = self._run_router(routed_input)
         topk_output = self.topk(routed_input, router_logits)
         latent = _replicated_bf16_linear(
             self.fc1_latent_proj,
@@ -768,12 +919,69 @@ class NemotronShortcutMoE(nn.Module):
         routed = self.experts(latent, topk_output)
         if self.reduce_routed:
             routed = tensor_model_parallel_all_reduce(routed)
-        out = _replicated_bf16_linear(
-            self.fc2_latent_proj,
-            self.fc2_norm(routed),
-            max_tokens=self._tiny_fc2_latent_max_tokens,
-        )
-        return out + self.shared_experts(shared_input)
+        return self._run_fc2_and_shared(routed, shared_input)
+
+
+def _can_use_max_len_dp_all_gather(
+    *,
+    forward_batch: ForwardBatch,
+    global_rows: int,
+    tp_size: int,
+) -> bool:
+    """Globally uniform check for MAX_LEN DP all-gather over ``tp_group``."""
+    return (
+        forward_batch.dp_padding_mode is not None
+        and forward_batch.dp_padding_mode.is_max_len()
+        and not world_dp_gather_enabled()
+        and global_rows > 0
+        and global_rows % tp_size == 0
+    )
+
+
+def _can_use_max_len_dp_reduce_scatter(
+    *,
+    forward_batch: ForwardBatch,
+    global_rows: int,
+    tp_size: int,
+    reduce_routed: bool,
+) -> bool:
+    """Globally uniform check for MAX_LEN DP reduce-scatter over ``tp_group``."""
+    return (
+        reduce_routed
+        and forward_batch.dp_padding_mode is not None
+        and forward_batch.dp_padding_mode.is_max_len()
+        and can_use_dp_reduce_scatter()
+        and global_rows > 0
+        and global_rows % tp_size == 0
+    )
+
+
+def _gather_dp_tensor(
+    local_tensor: torch.Tensor, global_rows: int, forward_batch: ForwardBatch
+) -> torch.Tensor:
+    """Gather a replicated ``attn_tp`` tensor ``[M_local, D]`` across DP ranks."""
+    global_tensor = torch.empty(
+        (global_rows, local_tensor.shape[1]),
+        dtype=local_tensor.dtype,
+        device=local_tensor.device,
+    )
+    parallel = get_parallel()
+    if _can_use_max_len_dp_all_gather(
+        forward_batch=forward_batch,
+        global_rows=global_rows,
+        tp_size=parallel.tp_size,
+    ):
+        chunk = global_rows // parallel.tp_size
+        start = parallel.attn_tp_rank * chunk
+        local_slice = local_tensor[start : start + chunk].contiguous()
+        parallel.tp_group.all_gather_into_tensor(global_tensor, local_slice)
+        return global_tensor
+    dp_gather_replicate(
+        global_tokens=global_tensor,
+        local_tokens=local_tensor,
+        forward_batch=forward_batch,
+    )
+    return global_tensor
 
 
 def _gather_dp_tokens(

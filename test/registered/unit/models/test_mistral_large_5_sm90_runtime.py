@@ -80,6 +80,8 @@ class TestMistral5Sm90Runtime(CustomTestCase):
                 16, dtype=torch.int32, device=device
             ),
             _verify_index_cache=None,
+            _arena_zero_seed_enabled=False,
+            _arena_verify_indices=lambda *args, **kwargs: None,
         )
         backend._layer_dims = lambda layer: GDPAttnBackend._layer_dims(backend, layer)
 
@@ -232,6 +234,7 @@ class TestMistral5Sm90Runtime(CustomTestCase):
             tiny_router_gemm_max_tokens=16,
             _tiny_fc1_latent_max_tokens=16,
             _tiny_fc2_latent_max_tokens=16,
+            _use_row_parallel_fc2=False,
             topk=lambda h, logits: seen_logits.append(logits) or (logits, logits),
             fc1_latent_proj=lin,
             experts=lambda latent, topk_out: latent,
@@ -241,6 +244,10 @@ class TestMistral5Sm90Runtime(CustomTestCase):
             shared_experts=lambda s: torch.zeros(
                 s.shape[0], k, device=device, dtype=torch.bfloat16
             ),
+        )
+        moe._run_router = lambda x: NemotronShortcutMoE._run_router(moe, x)
+        moe._run_fc2_and_shared = lambda r, s, **kw: (
+            NemotronShortcutMoE._run_fc2_and_shared(moe, r, s, **kw)
         )
 
         moe_out = NemotronShortcutMoE._forward(moe, x4, x4)
