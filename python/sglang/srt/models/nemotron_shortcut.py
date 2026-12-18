@@ -67,6 +67,7 @@ from sglang.srt.layers.moe.utils import (
 )
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.utils.common import add_prefix
@@ -96,6 +97,53 @@ def _sm90_fusion_enabled(env_var) -> bool:
         and env_var.get()
         and not batch_invariant_or_deterministic()
     )
+
+
+def _tiny_latent_gemm_max_tokens(n: int, k: int) -> int:
+    """Max token count where ``tiny_gemm_bf16`` beats cuBLAS for replicated
+    BF16 latent projections on Hopper (SM90); 0 on other architectures or
+    unsupported shapes."""
+    from sglang.kernels.arch import current_arch
+    from sglang.kernels.ops.gemm.tiny_gemm import can_use_tiny_gemm
+
+    cuda = current_arch().cuda
+    if cuda is None or cuda.sm_version != 90 or not can_use_tiny_gemm(n, k):
+        return 0
+    kn = k * n
+    if kn <= 13_000_000:
+        return 32
+    return 16
+
+
+def _replicated_bf16_max_tokens(linear: ReplicatedLinear) -> int:
+    """Precompute the ``tiny_gemm_bf16`` token cap for a replicated BF16 linear
+    once in ``__init__``; returns 0 when ineligible."""
+    if (
+        not _sm90_fusion_enabled(envs.SGLANG_OPT_NEMOTRON_SHORTCUT_TINY_GEMM)
+        or not isinstance(linear, ReplicatedLinear)
+        or not isinstance(linear.quant_method, UnquantizedLinearMethod)
+        or linear.bias is not None
+        or linear.weight.dtype != torch.bfloat16
+    ):
+        return 0
+    return _tiny_latent_gemm_max_tokens(*linear.weight.shape)
+
+
+def _replicated_bf16_linear(
+    linear: ReplicatedLinear,
+    x: torch.Tensor,
+    *,
+    max_tokens: Optional[int] = None,
+) -> torch.Tensor:
+    """Run a ``ReplicatedLinear`` via ``tiny_gemm_bf16`` for small-M BF16
+    batches when enabled and non-deterministic, else standard linear."""
+    cap = _replicated_bf16_max_tokens(linear) if max_tokens is None else max_tokens
+    if cap > 0 and x.is_cuda and x.dtype == torch.bfloat16 and 0 < x.shape[0] <= cap:
+        from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
+
+        return tiny_gemm_bf16(x.contiguous(), linear.weight)
+    out, _ = linear(x)
+    return out
 
 
 def clamped_relu2(
@@ -566,6 +614,18 @@ class NemotronShortcutMoE(nn.Module):
         self.gate.e_score_correction_bias = nn.Parameter(
             torch.empty(config.n_routed_experts, dtype=torch.float32)
         )
+        from sglang.kernels.ops.gemm.tiny_gemm import tiny_router_gemm_max_tokens
+
+        self.tiny_router_gemm_max_tokens = (
+            tiny_router_gemm_max_tokens(
+                num_experts=config.n_routed_experts,
+                hidden_size=config.hidden_size,
+                weight_dtype=self.gate.weight.dtype,
+            )
+            if _sm90_fusion_enabled(envs.SGLANG_OPT_NEMOTRON_SHORTCUT_TINY_GEMM)
+            and self.gate.weight.dtype == torch.bfloat16
+            else 0
+        )
         _check_clamped_relu2_backend()
         self.experts = get_moe_impl_class(quant_config)(
             num_experts=config.n_routed_experts,
@@ -619,6 +679,12 @@ class NemotronShortcutMoE(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("fc2_latent_proj", prefix),
         )
+        self._tiny_fc1_latent_max_tokens = _replicated_bf16_max_tokens(
+            self.fc1_latent_proj
+        )
+        self._tiny_fc2_latent_max_tokens = _replicated_bf16_max_tokens(
+            self.fc2_latent_proj
+        )
         self.shared_experts = NemotronShortcutMLP(
             config,
             intermediate_size=config.moe_shared_expert_intermediate_size,
@@ -655,15 +721,37 @@ class NemotronShortcutMoE(nn.Module):
         self, routed_input: torch.Tensor, shared_input: torch.Tensor
     ) -> torch.Tensor:
         # Megatron routes in FP32; BF16 operands with FP32 accumulation match it.
-        router_logits = torch.mm(
-            routed_input, self.gate.weight.t(), out_dtype=torch.float32
-        )
+        if (
+            self.tiny_router_gemm_max_tokens > 0
+            and routed_input.is_cuda
+            and routed_input.dtype == torch.bfloat16
+            and 0 < routed_input.shape[0] <= self.tiny_router_gemm_max_tokens
+        ):
+            from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
+
+            router_logits = tiny_gemm_bf16(
+                routed_input.contiguous(),
+                self.gate.weight,
+                out_dtype=torch.float32,
+            )
+        else:
+            router_logits = torch.mm(
+                routed_input, self.gate.weight.t(), out_dtype=torch.float32
+            )
         topk_output = self.topk(routed_input, router_logits)
-        latent, _ = self.fc1_latent_proj(routed_input)
+        latent = _replicated_bf16_linear(
+            self.fc1_latent_proj,
+            routed_input,
+            max_tokens=self._tiny_fc1_latent_max_tokens,
+        )
         routed = self.experts(latent, topk_output)
         if self.reduce_routed:
             routed = tensor_model_parallel_all_reduce(routed)
-        out, _ = self.fc2_latent_proj(self.fc2_norm(routed))
+        out = _replicated_bf16_linear(
+            self.fc2_latent_proj,
+            self.fc2_norm(routed),
+            max_tokens=self._tiny_fc2_latent_max_tokens,
+        )
         return out + self.shared_experts(shared_input)
 
 

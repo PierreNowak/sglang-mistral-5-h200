@@ -2945,6 +2945,9 @@ class Envs:
     SGLANG_OPT_CLAMPED_RELU2_TRITON = EnvBool(True)
     SGLANG_OPT_SM90_MXFP4_W4A16_MOE = EnvBool(True)
     SGLANG_OPT_SM90_MXFP4_W4A16_PREFILL = EnvBool(True)
+    SGLANG_OPT_SPARSE_MQA_DRAFT_EXTEND_CG = EnvBool(True)
+    SGLANG_OPT_NEMOTRON_SHORTCUT_TINY_GEMM = EnvBool(True)
+    SGLANG_OPT_GDP_FUSED_VERIFY_SEED = EnvBool(True)
 
     # ===================================================================
     # Symmetric memory
