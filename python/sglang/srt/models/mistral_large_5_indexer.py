@@ -28,9 +28,12 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization import QuantizationConfig
+from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.runtime_context import get_platform
 
 # DeepGEMM's MQA-logits kernels take 32 or 64 query heads.
 _DEEP_GEMM_HEADS = (32, 64)
@@ -78,6 +81,11 @@ class MistralLarge5Indexer(nn.Module):
             prefix=add_prefix("weights_proj", prefix),
         )
         self.k_norm = nn.LayerNorm(self.head_dim, eps=eps)
+        self._use_fused_index_q = (
+            bool(get_platform().is_sm90)
+            and envs.SGLANG_OPT_SPARSE_MQA_FUSED_STORE.get()
+            and not batch_invariant_or_deterministic()
+        )
 
     def forward(self, hidden_states: torch.Tensor) -> dict[str, torch.Tensor]:
         """The sparse MQA backend's index inputs: E4M3 queries [T, padded_heads, 128],
@@ -90,6 +98,22 @@ class MistralLarge5Indexer(nn.Module):
         k = self.k_norm(k)
         weights, _ = self.weights_proj(hidden_states)
         q = q.view(num_tokens, self.n_heads, self.head_dim)
+        if self._use_fused_index_q and q.is_cuda:
+            from sglang.kernels.ops.attention.dsa.sparse_mqa_store import (
+                quant_and_pad_index_q_triton,
+            )
+
+            q_fp8, weights = quant_and_pad_index_q_triton(
+                q,
+                weights,
+                weights_scale=self.weights_scale,
+                padded_heads=self.padded_heads,
+            )
+            return {
+                "mqa_index_q": q_fp8,
+                "mqa_index_k": k,
+                "mqa_index_weights": weights,
+            }
         if num_tokens == 0:
             q_fp8 = q.to(torch.float8_e4m3fn)
             q_scale = q.new_empty(num_tokens, self.n_heads, dtype=torch.float32)
