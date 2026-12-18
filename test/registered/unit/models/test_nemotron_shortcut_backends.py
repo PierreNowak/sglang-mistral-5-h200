@@ -436,12 +436,16 @@ class TestLaunchDefaults(CustomTestCase):
     def test_mistral_large_5_serves_its_mxfp4_head_and_fp32_logits(self):
         # Mistral 5's MTP experts are MXFP4 like the target's, and its
         # checkpoint computes the unembedding logits in FP32.
-        declared, per_token = self._apply(
-            ckpt_quant="mistral5_mx",
-            model_type="mistral_large_5_text",
-            nextn=3,
-            speculative_algorithm="EAGLE",
-        )
+        with patch(
+            "sglang.srt.arg_groups.nemotron_shortcut_hook.get_platform",
+            return_value=SimpleNamespace(is_sm90=False),
+        ):
+            declared, per_token = self._apply(
+                ckpt_quant="mistral5_mx",
+                model_type="mistral_large_5_text",
+                nextn=3,
+                speculative_algorithm="EAGLE",
+            )
         self.assertEqual(declared["quantization"], "mistral5_mx")
         self.assertEqual(declared["moe_runner_backend"], "flashinfer_cutedsl")
         self.assertEqual(
@@ -460,6 +464,23 @@ class TestLaunchDefaults(CustomTestCase):
             (3, 4),
         )
         # MXFP4 experts take MXFP8 activations, not per-token NVFP4 scales.
+        self.assertIsNone(per_token)
+
+    def test_mistral_large_5_sm90_defaults_to_humming(self):
+        with patch(
+            "sglang.srt.arg_groups.nemotron_shortcut_hook.get_platform",
+            return_value=SimpleNamespace(is_sm90=True),
+        ):
+            declared, per_token = self._apply(
+                ckpt_quant="mistral5_mx",
+                model_type="mistral_large_5_text",
+                nextn=3,
+                speculative_algorithm="EAGLE",
+            )
+        self.assertEqual(declared["quantization"], "mistral5_mx")
+        self.assertEqual(declared["moe_runner_backend"], "humming")
+        self.assertEqual(declared["speculative_moe_runner_backend"], "humming")
+        self.assertEqual(declared["attention_backend"], "sparse_mqa")
         self.assertIsNone(per_token)
 
     def test_mistral_large_5_explicit_kv_cache_flags_win(self):
