@@ -4077,16 +4077,9 @@ class Scheduler(
                 self._reject_bad_request(req, error_msg)
                 return
 
-        if (
-            isinstance(self.spec_algorithm, SpeculativeAlgorithm)
-            and self.spec_algorithm.is_some()
-            and req.sampling_params.min_p > 0
+        if error_msg := self._validate_spec_min_p(
+            self.spec_algorithm, req.sampling_params.min_p
         ):
-            error_msg = (
-                f"min_p is not supported with {self.spec_algorithm.name} "
-                "speculative decoding; "
-                "disable min_p or speculative decoding."
-            )
             req.set_finish_with_abort(error_msg)
             self.init_req_max_new_tokens(req)
             self._add_request_to_queue(req)
@@ -4323,6 +4316,24 @@ class Scheduler(
         else:
             self._bind_pp_arrival_prefetch(req, recv_req)
         self._finish_generate_request(req)
+
+    @staticmethod
+    def _validate_spec_min_p(
+        spec_algorithm: SpeculativeAlgorithm, min_p: float
+    ) -> Optional[str]:
+        if (
+            isinstance(spec_algorithm, SpeculativeAlgorithm)
+            and spec_algorithm.is_some()
+            and spec_algorithm
+            not in (SpeculativeAlgorithm.EAGLE, SpeculativeAlgorithm.EAGLE3)
+            and min_p > 0
+        ):
+            return (
+                f"min_p is not supported with {spec_algorithm.name} "
+                "speculative decoding; "
+                "disable min_p or speculative decoding."
+            )
+        return None
 
     def _finish_generate_request(self, req: Req) -> None:
         # Expected here too: the grammar queue holds it before it is queued.

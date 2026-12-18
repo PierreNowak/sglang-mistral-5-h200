@@ -265,8 +265,12 @@ def flash_mla_sparse_fwd_small_heads(
 
 def has_sparse_mqa() -> bool:
     """Whether the installed wheel carries the SM100 sparse-MQA kernels behind
-    the functions below."""
-    return hasattr(flash_mla, "flash_mla_sparse_mqa_fwd")
+    the functions below and the active device is SM100."""
+    return (
+        torch.cuda.is_available()
+        and torch.cuda.get_device_capability()[0] == 10
+        and hasattr(flash_mla, "flash_mla_sparse_mqa_fwd")
+    )
 
 
 def flash_mla_sparse_mqa_fwd(

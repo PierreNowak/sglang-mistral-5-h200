@@ -102,7 +102,9 @@ def make_humming_deepep_input_schema(
     return input_schema
 
 
-def prepare_humming_moe_layer(layer: FusedMoE, quant_config: dict):
+def prepare_humming_moe_layer(
+    layer: FusedMoE, quant_config: dict, *, is_gated: bool = True
+):
     weight_schema = BaseWeightSchema.from_config(quant_config)
     input_quant_config = envs.SGLANG_HUMMING_INPUT_QUANT_CONFIG.get() or {}
     if humming_is_layer_skipped(input_quant_config, layer.layer_name):
@@ -113,9 +115,10 @@ def prepare_humming_moe_layer(layer: FusedMoE, quant_config: dict):
 
     use_deepep_fp8_dispatch = configure_humming_deepep_dispatch(layer)
 
+    w13_n_mult = 2 if is_gated else 1
     shape_config = {
         "w13": (
-            layer.intermediate_size_per_partition * 2,
+            layer.intermediate_size_per_partition * w13_n_mult,
             layer.hidden_size,
         ),
         "w2": (
@@ -136,6 +139,7 @@ def prepare_humming_moe_layer(layer: FusedMoE, quant_config: dict):
             weight_schema=weight_schema,
             input_schema=input_schema,
             use_deepep_fp8_dispatch=use_deepep_fp8_dispatch,
+            is_gated=is_gated,
         )
         # Free the replaced blocks before later allocations split them and strand
         # the rest.
@@ -155,6 +159,8 @@ def _prepare_humming_moe_sublayer(
     weight_schema: BaseWeightSchema,
     input_schema: HummingInputSchema,
     use_deepep_fp8_dispatch: bool,
+    *,
+    is_gated: bool = True,
 ) -> None:
     # Release old-weight references before the next sublayer.
     # Step 1: convert weight to humming standard format
@@ -166,7 +172,7 @@ def _prepare_humming_moe_sublayer(
 
     shape_n_stacks = [shape_n]
     shape_k_stacks = [shape_k]
-    if sublayer_name == "w13":
+    if sublayer_name == "w13" and is_gated:
         shape_n_stacks = [shape_n // 2] * 2
 
     weight_schema_new, tensors = weight_schema.convert_humming(
