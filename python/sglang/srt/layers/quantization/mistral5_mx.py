@@ -35,6 +35,7 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import get_platform
@@ -311,7 +312,12 @@ class Mxfp4W4A8CuteDslMoEMethod(FusedMoEMethodBase):
 
 class Mxfp4W4A16HummingMoEMethod(FusedMoEMethodBase):
     """Packed MXFP4 experts on ``--moe-runner-backend humming`` (W4A16 BF16
-    activations for Hopper SM90), non-gated only."""
+    activations for Hopper SM90), non-gated only.
+
+    Uses the persistent SM90 W4A16 MXFP4 fused MoE kernel when supported and
+    non-deterministic, falling back to Humming for unlisted shapes or
+    deterministic mode (zero dual weight storage).
+    """
 
     def create_weights(
         self,
@@ -331,6 +337,16 @@ class Mxfp4W4A16HummingMoEMethod(FusedMoEMethodBase):
         )
 
     def process_weights_after_loading(self, layer: Module) -> None:
+        if not batch_invariant_or_deterministic():
+            from sglang.kernels.ops.moe.sm90_mxfp4_w4a16_moe import (
+                can_use_sm90_mxfp4_xdec,
+                prepare_sm90_mxfp4_xdec_layer,
+            )
+
+            if can_use_sm90_mxfp4_xdec(layer):
+                prepare_sm90_mxfp4_xdec_layer(layer)
+                return
+
         from sglang.srt.layers.quantization.humming_utils import (
             prepare_humming_moe_layer,
         )
@@ -366,6 +382,30 @@ class Mxfp4W4A16HummingMoEMethod(FusedMoEMethodBase):
     def apply(
         self, layer: Module, dispatch_output: StandardDispatchOutput
     ) -> CombineInput:
+        xdec_state = layer.__dict__.get("sm90_mxfp4_xdec_state")
+        if xdec_state is not None and dispatch_output.hidden_states_scale is None:
+            from sglang.kernels.ops.moe.sm90_mxfp4_w4a16_moe import (
+                run_sm90_mxfp4_xdec_moe,
+            )
+            from sglang.srt.layers.moe.token_dispatcher.standard import (
+                StandardCombineInput,
+            )
+
+            topk_output = dispatch_output.topk_output
+            routed_scaling_factor = (
+                None
+                if getattr(layer, "should_fuse_routed_scaling_factor_in_topk", False)
+                else self.moe_runner_config.routed_scaling_factor
+            )
+            out = run_sm90_mxfp4_xdec_moe(
+                state=xdec_state,
+                hidden_states=dispatch_output.hidden_states,
+                topk_ids=topk_output.topk_ids,
+                topk_weights=topk_output.topk_weights,
+                routed_scaling_factor=routed_scaling_factor,
+            )
+            return StandardCombineInput(hidden_states=out)
+
         from sglang.srt.layers.moe.moe_runner.humming import HummingMoeQuantInfo
 
         return self.runner.run(dispatch_output, HummingMoeQuantInfo(layer=layer))
