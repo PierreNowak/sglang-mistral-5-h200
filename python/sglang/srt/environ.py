@@ -2950,6 +2950,7 @@ class Envs:
     SGLANG_OPT_SPARSE_MQA_FUSED_STORE = EnvBool(True)
     SGLANG_OPT_NEMOTRON_SHORTCUT_TINY_GEMM = EnvBool(True)
     SGLANG_OPT_GDP_FUSED_VERIFY_SEED = EnvBool(True)
+    SGLANG_OPT_GDP_ARENA_ZERO_SEED = EnvBool(True)
 
     # ===================================================================
     # Symmetric memory

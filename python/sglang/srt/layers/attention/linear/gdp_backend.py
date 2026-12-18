@@ -32,17 +32,24 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
+from sglang.srt.layers.attention.linear.kernels.state_pool_io import (
+    ArenaVerifyIndices,
+    arena_state_pool,
+    arena_verify_indices,
+)
 from sglang.srt.layers.attention.linear.utils import (
     build_verify_intermediate_state_indices,
     select_verify_intermediate_state_indices,
 )
+from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+from sglang.srt.mem_cache.kv.layout.parts import ADDRESS_GRANULE_BYTES
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     mamba_track_aligned_len,
 )
 from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.runtime_context import mamba_cache_chunk_size
+from sglang.srt.runtime_context import get_platform, mamba_cache_chunk_size
 
 
 def gdp_split_conv_output(
@@ -174,6 +181,15 @@ def _seed_gdp_verify_states(
     flat[base] = ssm_states[slots_clamped]
 
 
+def _arena_zero_seed_enabled(verify_scratch_by_request_unit: bool) -> bool:
+    return (
+        bool(get_platform().is_sm90)
+        and envs.SGLANG_OPT_GDP_ARENA_ZERO_SEED.get()
+        and not batch_invariant_or_deterministic()
+        and bool(verify_scratch_by_request_unit)
+    )
+
+
 def gdp_verify_flashinfer(
     *,
     layer: RadixLinearAttention,
@@ -190,6 +206,7 @@ def gdp_verify_flashinfer(
     precomputed: Optional[
         tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
     ] = None,
+    arena_indices: Optional[ArenaVerifyIndices] = None,
 ) -> torch.Tensor:
     """Target verify of ``T`` chained draft tokens per row. The state after
     token ``t`` lands in ``scratch[scratch_rows[b], t]``; the live pool slot is
@@ -199,6 +216,23 @@ def gdp_verify_flashinfer(
     num_tokens, n, num_heads, head_k_dim = key.shape
     batch = num_tokens // num_draft_tokens
     head_v_dim = value.shape[-1]
+    if arena_indices is not None and num_draft_tokens > 1:
+        pool = arena_state_pool(ssm_states, arena_indices.granule)
+        out, _ = cake_gated_delta_product_mtp(
+            q=query.view(batch, num_draft_tokens, num_heads, head_k_dim),
+            k=key.view(batch, num_draft_tokens, n, num_heads, head_k_dim),
+            v=value.view(batch, num_draft_tokens, n, num_heads, head_v_dim),
+            initial_state=pool,
+            initial_state_indices=arena_indices.committed,
+            A_log=layer.A_log,
+            a=a.view(batch, num_draft_tokens, num_heads),
+            dt_bias=layer.dt_bias,
+            b=b.view(batch, num_draft_tokens, n, num_heads),
+            ssm_state_indices=arena_indices.scratch,
+            disable_state_update=False,
+            use_qk_l2norm=True,
+        )
+        return out.view(num_tokens, num_heads, head_v_dim)
     flat = scratch.view(-1, *scratch.shape[2:])
     if precomputed is not None:
         base, slots_clamped, init_indices, ssm_indices = precomputed
@@ -351,6 +385,9 @@ class GDPAttnBackend(MambaAttnBackendBase):
         )
         self.track_plan: Optional[GDPTrackPlan] = None
         self._verify_index_cache: Optional[tuple] = None
+        self._arena_zero_seed_enabled = _arena_zero_seed_enabled(
+            self.state_pool.verify_scratch_by_request_unit
+        )
 
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
@@ -359,13 +396,13 @@ class GDPAttnBackend(MambaAttnBackendBase):
         self.track_plan = None
         self._verify_index_cache = None
 
-    def init_forward_metadata_capture_cuda_graph(self, *args, **kwargs):
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        # Warmup and capture share one metadata object: clear any previous build
+        # so graph capture records fresh arena indices.
+        super().init_forward_metadata_in_graph(forward_batch)
         self._verify_index_cache = None
-        return super().init_forward_metadata_capture_cuda_graph(*args, **kwargs)
-
-    def init_forward_metadata_replay_cuda_graph(self, *args, **kwargs):
-        self._verify_index_cache = None
-        return super().init_forward_metadata_replay_cuda_graph(*args, **kwargs)
+        if self.forward_metadata is not None:
+            self.forward_metadata.arena_verify_indices = None
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         super().init_forward_metadata(forward_batch)
@@ -514,6 +551,39 @@ class GDPAttnBackend(MambaAttnBackendBase):
             ssm_states[plan.post_dst] = ssm_states[plan.post_src]
         return out.unsqueeze(0)
 
+    def _arena_verify_indices(
+        self,
+        layer_id: int,
+        cache_indices: torch.Tensor,
+        scratch_rows: torch.Tensor,
+        batch: int,
+        num_draft_tokens: int,
+    ) -> Optional[ArenaVerifyIndices]:
+        """This layer's arena slots for FlashInfer verify without state seeding,
+        built once per forward on ``self.forward_metadata.arena_verify_indices``."""
+        if not self._arena_zero_seed_enabled or num_draft_tokens <= 1:
+            return None
+        metadata = self.forward_metadata
+        state = self.state_layer(layer_id)
+        if metadata.arena_verify_indices is None:
+            cache = state.view.mamba_cache
+            if (
+                cache.intermediate_ssm is None
+                or cache.temporal.untyped_storage().data_ptr()
+                != cache.intermediate_ssm.untyped_storage().data_ptr()
+                or cache.temporal.dtype != cache.intermediate_ssm.dtype
+            ):
+                return None
+            metadata.arena_verify_indices = arena_verify_indices(
+                cache.temporal,
+                cache.intermediate_ssm,
+                cache_indices[:batch],
+                scratch_rows[:batch],
+                num_draft_tokens,
+                ADDRESS_GRANULE_BYTES,
+            )
+        return metadata.arena_verify_indices.layer(state.view_layer_id)
+
     def _forward_target_verify(self, layer, forward_batch, mixed_qkv, a, b):
         metadata = self.forward_metadata
         if metadata.retrieve_parent_token is not None:
@@ -523,7 +593,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
         num_draft_tokens = forward_batch.spec_info.draft_token_num
         batch = mixed_qkv.shape[0] // num_draft_tokens
         precomputed = None
-        if envs.SGLANG_OPT_GDP_FUSED_VERIFY_SEED.get():
+        if envs.SGLANG_OPT_GDP_FUSED_VERIFY_SEED.get() or self._arena_zero_seed_enabled:
             cache_key = (
                 id(forward_batch),
                 batch,
@@ -548,12 +618,15 @@ class GDPAttnBackend(MambaAttnBackendBase):
                     slots >= 0,
                     self.req_to_token_pool.size,
                 )
-                base = scratch_rows[:batch].to(torch.int64) * num_draft_tokens
-                slots_clamped = slots.clamp(min=0).long()
-                steps = torch.arange(num_draft_tokens, device=base.device)
-                init_indices = torch.where(slots >= 0, base, -1).to(torch.int32)
-                ssm_indices = (base[:, None] + steps).to(torch.int32)
-                precomputed = (base, slots_clamped, init_indices, ssm_indices)
+                if self._arena_zero_seed_enabled and num_draft_tokens > 1:
+                    precomputed = None
+                else:
+                    base = scratch_rows[:batch].to(torch.int64) * num_draft_tokens
+                    slots_clamped = slots.clamp(min=0).long()
+                    steps = torch.arange(num_draft_tokens, device=base.device)
+                    init_indices = torch.where(slots >= 0, base, -1).to(torch.int32)
+                    ssm_indices = (base[:, None] + steps).to(torch.int32)
+                    precomputed = (base, slots_clamped, init_indices, ssm_indices)
                 self._verify_index_cache = (
                     cache_key,
                     (scratch_rows, precomputed),
@@ -566,6 +639,13 @@ class GDPAttnBackend(MambaAttnBackendBase):
                 cache_indices[:batch] >= 0,
                 self.req_to_token_pool.size,
             )
+        arena_indices = self._arena_verify_indices(
+            layer.layer_id,
+            cache_indices,
+            scratch_rows,
+            batch,
+            num_draft_tokens,
+        )
         mixed = causal_conv1d_update(
             mixed_qkv.view(batch, num_draft_tokens, -1).transpose(1, 2),
             layer_cache.conv[0],
@@ -591,6 +671,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
             scratch_rows=scratch_rows,
             num_draft_tokens=num_draft_tokens,
             precomputed=precomputed,
+            arena_indices=arena_indices,
         )
 
     def _prefill(
