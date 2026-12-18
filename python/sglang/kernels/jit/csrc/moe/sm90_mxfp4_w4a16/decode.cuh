@@ -38,51 +38,48 @@ struct __align__(16) StageInfo {
   int item, phase, tile, rb, ks, st, last, n, p0, e, pad0, pad1;
 };
 
-// Tile order of a lane's experts across kExpGroups: count `c[g]` descending, ties by expert id.
-// Uses 55 words of shared scratch `Bsm` (11 bits x kExpGroups) for cross-group ballots.
-DEVI void key_rank_groups(const int (&c)[kExpGroups], int nb, int lane, u32* Bsm, int (&rank)[kExpGroups]) {
-  for (int b = nb; b >= 0; --b) {
+// Tile order of active experts (c[g] > 0) across kExpGroups: count descending, ties by
+// ascending expert id. O(kExpGroups + M/32) exact bucket histogram using warp __match_any_sync.
+// Inactive experts (c[g] == 0) receive rank = -1. Uses M u16 words in `hbuf` (reusing `tiles`).
+DEVI void key_rank_groups_hist(const int (&c)[kExpGroups], int M, int lane, u16* hbuf, int (&rank)[kExpGroups]) {
+  for (int b = lane; b < M; b += 32)
+    hbuf[b] = 0;
+  __syncwarp();
 #pragma unroll
-    for (int h = 0; h < kExpGroups; ++h) {
-      const u32 B = ballot((c[h] >> b) & 1);
-      if (lane == 0) Bsm[b * kExpGroups + h] = B;
+  for (int g = 0; g < kExpGroups; ++g) {
+    const int cg = c[g];
+    const u32 peer = __match_any_sync(~0u, cg);
+    if (cg > 0) {
+      const int leader = __ffs(peer) - 1;
+      if (lane == leader) hbuf[M - cg] = (u16)(hbuf[M - cg] + __popc(peer));
     }
+    __syncwarp();
+  }
+  // Exclusive prefix sum over M descending-count buckets hbuf[0..M-1].
+  int base = 0;
+  for (int b0 = 0; b0 < M; b0 += 32) {
+    const int b = b0 + lane;
+    const int v = b < M ? (int)hbuf[b] : 0;
+    const int s = wscan(v, lane);
+    if (b < M) hbuf[b] = (u16)(base + s - v);
+    base += shfl(s, 31);
   }
   __syncwarp();
 #pragma unroll
   for (int g = 0; g < kExpGroups; ++g) {
-    u32 gtm[kExpGroups], eqm[kExpGroups];
-#pragma unroll
-    for (int h = 0; h < kExpGroups; ++h) {
-      gtm[h] = 0u;
-      eqm[h] = ~0u;
-    }
     const int cg = c[g];
-    for (int b = nb; b >= 0; --b) {
-      const bool one = (cg >> b) & 1;
-#pragma unroll
-      for (int h = 0; h < kExpGroups; ++h) {
-        const u32 B = Bsm[b * kExpGroups + h];
-        if (one) {
-          eqm[h] &= B;
-        } else {
-          gtm[h] |= eqm[h] & B;
-          eqm[h] &= ~B;
-        }
-      }
+    const u32 peer = __match_any_sync(~0u, cg);
+    const int b0 = cg > 0 ? (int)hbuf[M - cg] : 0;
+    __syncwarp();
+    if (cg > 0) {
+      const int leader = __ffs(peer) - 1;
+      rank[g] = b0 + __popc(peer & ((1u << lane) - 1u));
+      if (lane == leader) hbuf[M - cg] = (u16)(b0 + __popc(peer));
+    } else {
+      rank[g] = -1;
     }
-    int r = 0;
-#pragma unroll
-    for (int h = 0; h < kExpGroups; ++h) {
-      r += __popc(gtm[h]);
-      if (h < g)
-        r += __popc(eqm[h]);
-      else if (h == g)
-        r += __popc(eqm[h] & ((1u << lane) - 1u));
-    }
-    rank[g] = r;
+    __syncwarp();
   }
-  __syncwarp();
 }
 // Alternate heavy and light experts, except the 5 lightest (nz = total active experts).
 DEVI int mix_rank_nz(int rank, int nz) {
@@ -805,22 +802,24 @@ DEVI void moe_body(const Params& P) {
       nu_arr[g] = GNEW && c > 0 ? (nt - 1) * GUPT + (c - (nt - 1) * T + GHC - 1) / GHC : 0;
       nz += __popc(ballot(c > 0));
     }
-    // Reuse tiles[MAXT] (>= 1280 B) as temporary scratch for ballots (220 B) then rank prefix sum.
-    key_rank_groups(c_arr, 10, lane, AS(u32, tiles), rank);
+    // Reuse tiles[MAXT] as temporary scratch for count-bucket histogram (2*M bytes) then rank prefix sum.
+    static_assert(MAXT * 4 >= 32 * MW, "tiles scratch too small for count histogram");
+    key_rank_groups_hist(c_arr, M, lane, AS(u16, tiles), rank);
     if constexpr (NT >= 8 && MW <= 8) {
 #pragma unroll
       for (int g = 0; g < kExpGroups; ++g)
-        rank[g] = mix_rank_nz(rank[g], nz);
+        if (rank[g] >= 0) rank[g] = mix_rank_nz(rank[g], nz);
     }
     ushort4* rk = tiles;
 #pragma unroll
     for (int g = 0; g < kExpGroups; ++g)
-      rk[rank[g]] = make_ushort4((u16)c_arr[g], (u16)nt_arr[g], (u16)nu_arr[g], (u16)0);
+      if (rank[g] >= 0) rk[rank[g]] = make_ushort4((u16)c_arr[g], (u16)nt_arr[g], (u16)nu_arr[g], (u16)0);
     __syncwarp();
     int base_c = 0, base_t = 0, base_u = 0;
-#pragma unroll
-    for (int g = 0; g < kExpGroups; ++g) {
-      const ushort4 mine = rk[g * 32 + lane];
+    const int nz_groups = (nz + 31) >> 5;
+    for (int g = 0; g < nz_groups; ++g) {
+      const int idx = g * 32 + lane;
+      const ushort4 mine = idx < nz ? rk[idx] : make_ushort4(0, 0, 0, 0);
       int sc = mine.x, st = mine.y, su = mine.z;
       for (int d = 1; d < 32; d <<= 1) {
         const int a = shfl_up(sc, d), b = shfl_up(st, d), u = GNEW ? shfl_up(su, d) : 0;
@@ -830,8 +829,9 @@ DEVI void moe_body(const Params& P) {
           su += u;
         }
       }
-      rk[g * 32 + lane] =
-          make_ushort4((u16)(base_c + sc - mine.x), (u16)(base_t + st - mine.y), (u16)(base_u + su - mine.z), (u16)0);
+      if (idx < nz)
+        rk[idx] =
+            make_ushort4((u16)(base_c + sc - mine.x), (u16)(base_t + st - mine.y), (u16)(base_u + su - mine.z), (u16)0);
       base_c += shfl(sc, 31);
       base_t += shfl(st, 31);
       base_u += shfl(su, 31);
@@ -841,10 +841,16 @@ DEVI void moe_body(const Params& P) {
     int o_arr[kExpGroups], to_arr[kExpGroups], uo_arr[kExpGroups];
 #pragma unroll
     for (int g = 0; g < kExpGroups; ++g) {
-      const ushort4 ex = rk[rank[g]];
-      o_arr[g] = ex.x;
-      to_arr[g] = ex.y;
-      uo_arr[g] = ex.z;
+      if (rank[g] >= 0) {
+        const ushort4 ex = rk[rank[g]];
+        o_arr[g] = ex.x;
+        to_arr[g] = ex.y;
+        uo_arr[g] = ex.z;
+      } else {
+        o_arr[g] = 0;
+        to_arr[g] = 0;
+        uo_arr[g] = 0;
+      }
     }
     __syncwarp();
 #pragma unroll
@@ -906,71 +912,76 @@ DEVI void moe_body(const Params& P) {
     consumer_sync();
     if (tid == 0) mbar_arrive(plr);
     if constexpr (!HB && !GNEW) {
-      constexpr int kGH = (kHidden / 8 + 255) / 256;  // 16-byte chunks per thread and row
-      const int np_all = scal[3];
-      const int gch = (np_all + (int)gridDim.x - 1) / (int)gridDim.x;
-      const int gnc = gch > 0 ? (np_all + gch - 1) / gch : 0;
-      int tile = 0;
-      if (tid == 0) scal[9] = gc0;
-      consumer_sync();
-      int gc = scal[9];
-      for (;;) {
+      static_assert(
+          !IT2K || (MOE_XDIRV && (8 * (WGMIN - 1) + 1 > 16)),
+          "IT2K M<=16 staging skip requires direct xdir load and wgl == false for n <= 16");
+      if (!(IT2K && M <= 16)) {
+        constexpr int kGH = (kHidden / 8 + 255) / 256;  // 16-byte chunks per thread and row
+        const int np_all = scal[3];
+        const int gch = (np_all + (int)gridDim.x - 1) / (int)gridDim.x;
+        const int gnc = gch > 0 ? (np_all + gch - 1) / gch : 0;
+        int tile = 0;
+        if (tid == 0) scal[9] = gc0;
         consumer_sync();
-        if (gc >= gnc) break;
-        if (tid == 0) scal[9] = atomicAdd(CB + 7, 1);
-        const int pb = gc * gch, pe = min(np_all, pb + gch);
-        for (int pg = pb; pg < pe; pg += 4) {
-          uint4 val[4][kGH];
-          int tl[4], ri[4];
-          bool wg[4];
-          for (int r = 0; r < 4; ++r) {
-            const int p = pg + r;
-            tl[r] = 0;
-            ri[r] = 0;
-            wg[r] = false;
-            if (p < pe) {
-              while (tile + 1 < scal[0] && tiles[tile + 1].y <= p)
-                ++tile;
-              tl[r] = tile;
-              ri[r] = p - tiles[tile].y;
-              wg[r] = (tiles[tile].z + 7) / 8 >= WGMIN;
-              const u16* srow = P.x + (size_t)pair_tok[p] * kHidden;
-              for (int h = 0; h < kGH; ++h) {
-                const int ch = tid + 256 * h;
-                if (kHidden % 2048 != 0 && ch >= kHidden / 8) continue;
-                if (wg[r]) {
-                  const int c64 = ch >> 3, pc = ch & 7, lc = pc ^ (ri[r] & 7);
-                  u32 v[4];
-                  for (int e2 = 0; e2 < 4; ++e2) {
-                    const int qp = lc * 8 + e2 * 2, jj = qp >> 4, pp = qp & 15;
-                    const int k = c64 * 64 + 16 * ((pp & 7) >> 1) + 4 * jj + ((pp >> 3) << 1);
-                    v[e2] = __ldg(AS(const u32, srow + k));
-                  }
-                  val[r][h] = make_uint4(v[0], v[1], v[2], v[3]);
-                } else
-                  val[r][h] = __ldg(AS(const uint4, srow) + ch);
-              }
-            }
-          }
-          for (int r = 0; r < 4; ++r)
-            if (pg + r < pe)
-              for (int h = 0; h < kGH; ++h) {
-                const int ch = tid + 256 * h;
-                if (kHidden % 2048 != 0 && ch >= kHidden / 8) continue;
-                if (wg[r]) {
-                  const int c64 = ch >> 3, pc = ch & 7;
-                  u16* dtile = P.xs + (size_t)tl[r] * ST1X * T * XP / 2;
-                  *AS(uint4, dtile + ((size_t)c64 * T + ri[r]) * 64 + pc * 8) = val[r][h];
-                } else {
-                  u8* dst = AS(u8, P.xs) + ((size_t)tl[r] * ST1X * T + ri[r]) * XP;
-                  const int st = ch / (KST / 8), w = ch - st * (KST / 8);
-                  *AS(uint4, dst + (size_t)st * T * XP + w * 16) = val[r][h];
+        int gc = scal[9];
+        for (;;) {
+          consumer_sync();
+          if (gc >= gnc) break;
+          if (tid == 0) scal[9] = atomicAdd(CB + 7, 1);
+          const int pb = gc * gch, pe = min(np_all, pb + gch);
+          for (int pg = pb; pg < pe; pg += 4) {
+            uint4 val[4][kGH];
+            int tl[4], ri[4];
+            bool wg[4];
+            for (int r = 0; r < 4; ++r) {
+              const int p = pg + r;
+              tl[r] = 0;
+              ri[r] = 0;
+              wg[r] = false;
+              if (p < pe) {
+                while (tile + 1 < scal[0] && tiles[tile + 1].y <= p)
+                  ++tile;
+                tl[r] = tile;
+                ri[r] = p - tiles[tile].y;
+                wg[r] = (tiles[tile].z + 7) / 8 >= WGMIN;
+                const u16* srow = P.x + (size_t)pair_tok[p] * kHidden;
+                for (int h = 0; h < kGH; ++h) {
+                  const int ch = tid + 256 * h;
+                  if (kHidden % 2048 != 0 && ch >= kHidden / 8) continue;
+                  if (wg[r]) {
+                    const int c64 = ch >> 3, pc = ch & 7, lc = pc ^ (ri[r] & 7);
+                    u32 v[4];
+                    for (int e2 = 0; e2 < 4; ++e2) {
+                      const int qp = lc * 8 + e2 * 2, jj = qp >> 4, pp = qp & 15;
+                      const int k = c64 * 64 + 16 * ((pp & 7) >> 1) + 4 * jj + ((pp >> 3) << 1);
+                      v[e2] = __ldg(AS(const u32, srow + k));
+                    }
+                    val[r][h] = make_uint4(v[0], v[1], v[2], v[3]);
+                  } else
+                    val[r][h] = __ldg(AS(const uint4, srow) + ch);
                 }
               }
+            }
+            for (int r = 0; r < 4; ++r)
+              if (pg + r < pe)
+                for (int h = 0; h < kGH; ++h) {
+                  const int ch = tid + 256 * h;
+                  if (kHidden % 2048 != 0 && ch >= kHidden / 8) continue;
+                  if (wg[r]) {
+                    const int c64 = ch >> 3, pc = ch & 7;
+                    u16* dtile = P.xs + (size_t)tl[r] * ST1X * T * XP / 2;
+                    *AS(uint4, dtile + ((size_t)c64 * T + ri[r]) * 64 + pc * 8) = val[r][h];
+                  } else {
+                    u8* dst = AS(u8, P.xs) + ((size_t)tl[r] * ST1X * T + ri[r]) * XP;
+                    const int st = ch / (KST / 8), w = ch - st * (KST / 8);
+                    *AS(uint4, dst + (size_t)st * T * XP + w * 16) = val[r][h];
+                  }
+                }
+          }
+          consumer_sync();
+          if (tid == 0) red_release(CB + 3, 1);
+          gc = scal[9];
         }
-        consumer_sync();
-        if (tid == 0) red_release(CB + 3, 1);
-        gc = scal[9];
       }
     }
     if (tid == 0) mbar_arrive(rdy);
@@ -1286,7 +1297,7 @@ DEVI void moe_body(const Params& P) {
         u32 cdst = pscl ? WB + pkw * RGS * SRG : pkw * RGS * 2048;
         u32 cbytes = pscl ? RGS * SRG : RGS * 2048;
         u32 lrdy = 0;
-        const bool xdir = MOE_XDIRV && (HB || item == fi0) && phase == 1 && !wgl;
+        const bool xdir = MOE_XDIRV && (HB || (IT2K && M <= 16) || item == fi0) && phase == 1 && !wgl;
         if (xdir) {
           if (!plr_done) {
             if (lane == 0) mbar_sleep(plr, 0);
