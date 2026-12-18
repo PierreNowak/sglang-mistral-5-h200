@@ -30,6 +30,7 @@ from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     TRTLLMMLABackend,
 )
+from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -186,6 +187,14 @@ def _prefill_graph_max_tokens(graph_runner: Optional[BaseRunner]) -> int:
     if isinstance(graph_runner, PrefillCudaGraphRunner):
         return graph_runner.max_num_tokens
     return 0
+
+
+def _sparse_mqa_draft_extend_cg_enabled() -> bool:
+    """Whether ``SparseMqaAttnBackend`` enables ``draft_extend`` CUDA graphs."""
+    return (
+        envs.SGLANG_OPT_SPARSE_MQA_DRAFT_EXTEND_CG.get()
+        and not batch_invariant_or_deterministic()
+    )
 
 
 class EagleDraftWorker(EagleDraftWorkerBase):
@@ -728,6 +737,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             from sglang.srt.layers.attention.flashmla_backend import FlashMLABackend
 
             graph_supported_backend_types.append(FlashMLABackend)
+            if _sparse_mqa_draft_extend_cg_enabled():
+                from sglang.srt.layers.attention.sparse_mqa_backend import (
+                    SparseMqaAttnBackend,
+                )
+
+                graph_supported_backend_types.append(SparseMqaAttnBackend)
 
         graph_supported_backend = isinstance(
             self.draft_extend_attn_backend,

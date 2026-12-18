@@ -30,6 +30,7 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_fn,
     causal_conv1d_update,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
 from sglang.srt.layers.attention.linear.utils import (
     build_verify_intermediate_state_indices,
@@ -149,6 +150,30 @@ def gdp_decode_flashinfer(
     return out.squeeze(1)
 
 
+def _seed_gdp_verify_states(
+    ssm_states: torch.Tensor,
+    flat: torch.Tensor,
+    slots_clamped: torch.Tensor,
+    base: torch.Tensor,
+) -> None:
+    """Bitwise-identical seed copy for ``flat[base] = ssm_states[slots_clamped]``."""
+    if base.shape[0] == 0:
+        return
+    if (
+        ssm_states.is_cuda
+        and ssm_states.is_contiguous()
+        and flat.is_contiguous()
+        and envs.SGLANG_OPT_GDP_FUSED_VERIFY_SEED.get()
+    ):
+        from sglang.kernels.ops.attention.gdp_verify_seed import (
+            seed_gdp_verify_states_triton,
+        )
+
+        seed_gdp_verify_states_triton(ssm_states, flat, slots_clamped, base)
+        return
+    flat[base] = ssm_states[slots_clamped]
+
+
 def gdp_verify_flashinfer(
     *,
     layer: RadixLinearAttention,
@@ -162,6 +187,9 @@ def gdp_verify_flashinfer(
     scratch: torch.Tensor,
     scratch_rows: torch.Tensor,
     num_draft_tokens: int,
+    precomputed: Optional[
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    ] = None,
 ) -> torch.Tensor:
     """Target verify of ``T`` chained draft tokens per row. The state after
     token ``t`` lands in ``scratch[scratch_rows[b], t]``; the live pool slot is
@@ -172,23 +200,29 @@ def gdp_verify_flashinfer(
     batch = num_tokens // num_draft_tokens
     head_v_dim = value.shape[-1]
     flat = scratch.view(-1, *scratch.shape[2:])
-    base = scratch_rows[:batch].to(torch.int64) * num_draft_tokens
-    slots = cache_indices[:batch]
+    if precomputed is not None:
+        base, slots_clamped, init_indices, ssm_indices = precomputed
+    else:
+        base = scratch_rows[:batch].to(torch.int64) * num_draft_tokens
+        slots = cache_indices[:batch]
+        slots_clamped = slots.clamp(min=0).long()
+        steps = torch.arange(num_draft_tokens, device=base.device)
+        init_indices = torch.where(slots >= 0, base, -1).to(torch.int32)
+        ssm_indices = (base[:, None] + steps).to(torch.int32)
     # Seed step 0 with the live state: the kernel reads a row's state before it
     # writes that row's token-0 state over it.
-    flat[base] = ssm_states[slots.clamp(min=0).long()]
-    steps = torch.arange(num_draft_tokens, device=base.device)
+    _seed_gdp_verify_states(ssm_states, flat, slots_clamped, base)
     out, _ = cake_gated_delta_product_mtp(
         q=query.view(batch, num_draft_tokens, num_heads, head_k_dim),
         k=key.view(batch, num_draft_tokens, n, num_heads, head_k_dim),
         v=value.view(batch, num_draft_tokens, n, num_heads, head_v_dim),
         initial_state=flat,
-        initial_state_indices=torch.where(slots >= 0, base, -1).to(torch.int32),
+        initial_state_indices=init_indices,
         A_log=layer.A_log,
         a=a.view(batch, num_draft_tokens, num_heads),
         dt_bias=layer.dt_bias,
         b=b.view(batch, num_draft_tokens, n, num_heads),
-        ssm_state_indices=(base[:, None] + steps).to(torch.int32),
+        ssm_state_indices=ssm_indices,
         disable_state_update=False,
         use_qk_l2norm=True,
     )
@@ -316,16 +350,27 @@ class GDPAttnBackend(MambaAttnBackendBase):
             )
         )
         self.track_plan: Optional[GDPTrackPlan] = None
+        self._verify_index_cache: Optional[tuple] = None
 
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
     ):
         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
         self.track_plan = None
+        self._verify_index_cache = None
+
+    def init_forward_metadata_capture_cuda_graph(self, *args, **kwargs):
+        self._verify_index_cache = None
+        return super().init_forward_metadata_capture_cuda_graph(*args, **kwargs)
+
+    def init_forward_metadata_replay_cuda_graph(self, *args, **kwargs):
+        self._verify_index_cache = None
+        return super().init_forward_metadata_replay_cuda_graph(*args, **kwargs)
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         super().init_forward_metadata(forward_batch)
         self.track_plan = None
+        self._verify_index_cache = None
         metadata = self.forward_metadata
         mode = forward_batch.forward_mode
         if (
@@ -477,12 +522,50 @@ class GDPAttnBackend(MambaAttnBackendBase):
         cache_indices = metadata.mamba_cache_indices
         num_draft_tokens = forward_batch.spec_info.draft_token_num
         batch = mixed_qkv.shape[0] // num_draft_tokens
-        scratch_rows = select_verify_intermediate_state_indices(
-            self.verify_intermediate_state_indices,
-            forward_batch.req_pool_indices,
-            cache_indices[:batch] >= 0,
-            self.req_to_token_pool.size,
-        )
+        precomputed = None
+        if envs.SGLANG_OPT_GDP_FUSED_VERIFY_SEED.get():
+            cache_key = (
+                id(forward_batch),
+                batch,
+                num_draft_tokens,
+                torch.cuda.is_current_stream_capturing()
+                if mixed_qkv.is_cuda
+                else False,
+            )
+            cached = self._verify_index_cache
+            if (
+                cached is not None
+                and cached[0] == cache_key
+                and layer.layer_id > cached[2]
+            ):
+                scratch_rows, precomputed = cached[1]
+                self._verify_index_cache = (cache_key, cached[1], layer.layer_id)
+            else:
+                slots = cache_indices[:batch]
+                scratch_rows = select_verify_intermediate_state_indices(
+                    self.verify_intermediate_state_indices,
+                    forward_batch.req_pool_indices,
+                    slots >= 0,
+                    self.req_to_token_pool.size,
+                )
+                base = scratch_rows[:batch].to(torch.int64) * num_draft_tokens
+                slots_clamped = slots.clamp(min=0).long()
+                steps = torch.arange(num_draft_tokens, device=base.device)
+                init_indices = torch.where(slots >= 0, base, -1).to(torch.int32)
+                ssm_indices = (base[:, None] + steps).to(torch.int32)
+                precomputed = (base, slots_clamped, init_indices, ssm_indices)
+                self._verify_index_cache = (
+                    cache_key,
+                    (scratch_rows, precomputed),
+                    layer.layer_id,
+                )
+        else:
+            scratch_rows = select_verify_intermediate_state_indices(
+                self.verify_intermediate_state_indices,
+                forward_batch.req_pool_indices,
+                cache_indices[:batch] >= 0,
+                self.req_to_token_pool.size,
+            )
         mixed = causal_conv1d_update(
             mixed_qkv.view(batch, num_draft_tokens, -1).transpose(1, 2),
             layer_cache.conv[0],
@@ -507,6 +590,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
             scratch=layer_cache.intermediate_ssm,
             scratch_rows=scratch_rows,
             num_draft_tokens=num_draft_tokens,
+            precomputed=precomputed,
         )
 
     def _prefill(
