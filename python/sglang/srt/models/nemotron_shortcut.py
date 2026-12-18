@@ -41,6 +41,7 @@ from sglang.srt.configs.nemotron_shortcut import (
     gdp_value_dim,
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
     dp_scatter,
@@ -65,6 +66,7 @@ from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
 )
 from sglang.srt.layers.quantization import QuantizationConfig
+from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.utils.common import add_prefix
@@ -82,14 +84,36 @@ from sglang.srt.models.nemotron_shortcut_vision import (
     nemotron_shortcut_image_features,
 )
 from sglang.srt.models.pixtral import PixtralHFVisionModel
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_platform
 
 logger = logging.getLogger(__name__)
 
 
-def clamped_relu2(x: torch.Tensor, clamp_value: float) -> torch.Tensor:
+def _sm90_fusion_enabled(env_var) -> bool:
+    """Whether an SM90-only Triton fusion is active (computed in ``__init__``)."""
+    return (
+        bool(get_platform().is_sm90)
+        and env_var.get()
+        and not batch_invariant_or_deterministic()
+    )
+
+
+def clamped_relu2(
+    x: torch.Tensor,
+    clamp_value: float,
+    *,
+    use_triton: Optional[bool] = None,
+) -> torch.Tensor:
     """Soft-clamped squared ReLU, relu(c * tanh(x / c))^2, with the soft clamp
     taken in FP32 as in the reference."""
+    if x.is_cuda and (
+        use_triton
+        if use_triton is not None
+        else _sm90_fusion_enabled(envs.SGLANG_OPT_CLAMPED_RELU2_TRITON)
+    ):
+        from sglang.kernels.ops.activation.clamped_relu2 import clamped_relu2_triton
+
+        return clamped_relu2_triton(x, clamp_value)
     x = (clamp_value * torch.tanh(x.float() / clamp_value)).to(x.dtype)
     return torch.square(F.relu(x))
 
@@ -166,6 +190,9 @@ class NemotronShortcutMLP(nn.Module):
     ):
         super().__init__()
         self.clamp_value = config.activation_clamp_value
+        self._use_triton_clamped_relu2 = _sm90_fusion_enabled(
+            envs.SGLANG_OPT_CLAMPED_RELU2_TRITON
+        )
         self.up_proj = ColumnParallelLinear(
             input_size=config.hidden_size,
             output_size=intermediate_size,
@@ -188,7 +215,11 @@ class NemotronShortcutMLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x, _ = self.up_proj(x)
-        x, _ = self.down_proj(clamped_relu2(x, self.clamp_value))
+        x, _ = self.down_proj(
+            clamped_relu2(
+                x, self.clamp_value, use_triton=self._use_triton_clamped_relu2
+            )
+        )
         return x
 
 
@@ -432,9 +463,26 @@ def route_logit_space(
     topk: int,
     renormalize: bool,
     bias: torch.Tensor,
+    use_triton: Optional[bool] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select topk(logits + bias), weight by the unbiased sigmoid scores
     (routed_scaling_factor is applied by the caller)."""
+    if gating_output.is_cuda and (
+        use_triton
+        if use_triton is not None
+        else _sm90_fusion_enabled(envs.SGLANG_OPT_NEMOTRON_SHORTCUT_FUSED_ROUTER)
+    ):
+        from sglang.kernels.ops.moe.nemotron_shortcut_routing import (
+            nemotron_shortcut_sigmoid_topk_triton,
+        )
+
+        return nemotron_shortcut_sigmoid_topk_triton(
+            gating_output=gating_output,
+            topk=topk,
+            renormalize=renormalize,
+            bias=bias,
+            bias_space="logit",
+        )
     logits = gating_output.float()
     topk_ids = torch.topk(logits + bias, k=topk, dim=-1, sorted=False)[1]
     topk_weights = logits.gather(1, topk_ids).sigmoid()
@@ -450,9 +498,26 @@ def route_score_space(
     topk: int,
     renormalize: bool,
     bias: torch.Tensor,
+    use_triton: Optional[bool] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select topk(sigmoid(logits) + bias), weight by the unbiased sigmoid
     scores (routed_scaling_factor is applied by the caller)."""
+    if gating_output.is_cuda and (
+        use_triton
+        if use_triton is not None
+        else _sm90_fusion_enabled(envs.SGLANG_OPT_NEMOTRON_SHORTCUT_FUSED_ROUTER)
+    ):
+        from sglang.kernels.ops.moe.nemotron_shortcut_routing import (
+            nemotron_shortcut_sigmoid_topk_triton,
+        )
+
+        return nemotron_shortcut_sigmoid_topk_triton(
+            gating_output=gating_output,
+            topk=topk,
+            renormalize=renormalize,
+            bias=bias,
+            bias_space="score",
+        )
     scores = gating_output.float().sigmoid()
     topk_ids = torch.topk(scores + bias, k=topk, dim=-1, sorted=False)[1]
     topk_weights = scores.gather(1, topk_ids)
@@ -517,6 +582,9 @@ class NemotronShortcutMoE(nn.Module):
             routing_method_type=RoutingMethodType.DeepSeekV3,
             routed_scaling_factor=self.routed_scaling_factor,
         )
+        self._use_fused_router = _sm90_fusion_enabled(
+            envs.SGLANG_OPT_NEMOTRON_SHORTCUT_FUSED_ROUTER
+        )
         self.topk = TopK(
             top_k=config.num_experts_per_tok,
             layer_id=layer_id,
@@ -525,6 +593,7 @@ class NemotronShortcutMoE(nn.Module):
             custom_routing_function=functools.partial(
                 _ROUTE_BY_BIAS_SPACE[config.moe_router_bias_space],
                 bias=self.gate.e_score_correction_bias,
+                use_triton=self._use_fused_router,
             ),
             routed_scaling_factor=self.routed_scaling_factor,
             apply_routed_scaling_factor_on_output=(
@@ -632,6 +701,9 @@ class NemotronShortcutSingleBranchLayer(nn.Module):
         super().__init__()
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.residual_connection = NemotronShortcutWideResidualConnection(config)
+        self._use_fused_wide_residual = _sm90_fusion_enabled(
+            envs.SGLANG_OPT_NEMOTRON_SHORTCUT_FUSED_WIDE_RESIDUAL
+        )
         self.is_mlp = layer_type == "mlp"
         if self.is_mlp:
             # Local tokens: no DP gather, so the MLP shards over attention TP.
@@ -652,11 +724,35 @@ class NemotronShortcutSingleBranchLayer(nn.Module):
     ) -> torch.Tensor:
         if forward_batch.forward_mode.is_idle():
             return streams
-        branch_input = self.input_layernorm(self.residual_connection.read(streams))
+        use_fused = streams.is_cuda and self._use_fused_wide_residual
+        if use_fused:
+            from sglang.kernels.ops.layernorm.nemotron_shortcut_wide_residual import (
+                wide_residual_read_rmsnorm_triton,
+                wide_residual_write_triton,
+            )
+
+            branch_input = wide_residual_read_rmsnorm_triton(
+                streams=streams,
+                num_streams=self.residual_connection.num_streams,
+                read_logit=self.residual_connection.read_logit,
+                norm_weight=self.input_layernorm.weight,
+                eps=self.input_layernorm.variance_epsilon,
+            )
+        else:
+            branch_input = self.input_layernorm(self.residual_connection.read(streams))
         if self.is_mlp:
             update = self.mlp(branch_input)
         else:
             update = self.mixer(branch_input, forward_batch)
+        if use_fused:
+            return wide_residual_write_triton(
+                streams=streams,
+                update=update,
+                num_streams=self.residual_connection.num_streams,
+                write_logit=self.residual_connection.write_logit,
+                retention_logit=self.residual_connection.retention_logit,
+                max_forget=self.residual_connection.max_forget,
+            )
         return self.residual_connection.write(streams, update)
 
 
@@ -677,6 +773,9 @@ class ShortcutMoELayer(nn.Module):
             config, layer_id, quant_config, prefix=add_prefix("moe", prefix)
         )
         self.moe_residual_connection = NemotronShortcutWideResidualConnection(config)
+        self._use_fused_wide_residual = _sm90_fusion_enabled(
+            envs.SGLANG_OPT_NEMOTRON_SHORTCUT_FUSED_WIDE_RESIDUAL
+        )
         self.uses_gdp = layer_type == "shortcut_moe_gdp"
         # Checkpoint names: `mixer` for GDP, `self_attn` for attention.
         mixer = _build_mixer(config, layer_type, layer_id, quant_config, prefix)
@@ -688,9 +787,60 @@ class ShortcutMoELayer(nn.Module):
     def forward(
         self, streams: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
+        mixer = self.mixer if self.uses_gdp else self.self_attn
+        if streams.is_cuda and self._use_fused_wide_residual:
+            from sglang.kernels.ops.layernorm.nemotron_shortcut_wide_residual import (
+                wide_residual_dual_read_rmsnorm_triton,
+                wide_residual_read_rmsnorm_triton,
+                wide_residual_write_and_read_rmsnorm_triton,
+                wide_residual_write_triton,
+            )
+
+            routed_input, mixer_input = wide_residual_dual_read_rmsnorm_triton(
+                streams=streams,
+                num_streams=self.shortcut_read.num_streams,
+                r1_logit=self.shortcut_read.logit,
+                w1=self.shortcut_input_layernorm.weight,
+                eps1=self.shortcut_input_layernorm.variance_epsilon,
+                r2_logit=self.mixer_residual_connection.read_logit,
+                w2=self.input_layernorm.weight,
+                eps2=self.input_layernorm.variance_epsilon,
+            )
+            # An idle attention-DP rank has no tokens, but joins the MoE gather.
+            if not forward_batch.forward_mode.is_idle():
+                mixer_update = mixer(mixer_input, forward_batch)
+                streams, shared_input, _ = wide_residual_write_and_read_rmsnorm_triton(
+                    streams=streams,
+                    update=mixer_update,
+                    num_streams=self.mixer_residual_connection.num_streams,
+                    write_logit=self.mixer_residual_connection.write_logit,
+                    retention_logit=self.mixer_residual_connection.retention_logit,
+                    max_forget=self.mixer_residual_connection.max_forget,
+                    r1_logit=self.moe_residual_connection.read_logit,
+                    w1=self.pre_moe_layernorm.weight,
+                    eps1=self.pre_moe_layernorm.variance_epsilon,
+                )
+                assert shared_input is not None
+            else:
+                shared_input = wide_residual_read_rmsnorm_triton(
+                    streams=streams,
+                    num_streams=self.moe_residual_connection.num_streams,
+                    read_logit=self.moe_residual_connection.read_logit,
+                    norm_weight=self.pre_moe_layernorm.weight,
+                    eps=self.pre_moe_layernorm.variance_epsilon,
+                )
+            update = self.moe(routed_input, shared_input, forward_batch)
+            return wide_residual_write_triton(
+                streams=streams,
+                update=update,
+                num_streams=self.moe_residual_connection.num_streams,
+                write_logit=self.moe_residual_connection.write_logit,
+                retention_logit=self.moe_residual_connection.retention_logit,
+                max_forget=self.moe_residual_connection.max_forget,
+            )
+
         routed_input = self.shortcut_input_layernorm(self.shortcut_read(streams))
         mixer_input = self.input_layernorm(self.mixer_residual_connection.read(streams))
-        mixer = self.mixer if self.uses_gdp else self.self_attn
         # An idle attention-DP rank has no tokens, but joins the MoE gather.
         if not forward_batch.forward_mode.is_idle():
             streams = self.mixer_residual_connection.write(
@@ -784,6 +934,9 @@ class NemotronShortcutTextModel(nn.Module):
         self.residual_dtype = (
             torch.float32 if config.residual_in_fp32 else torch.get_default_dtype()
         )
+        self._use_fused_wide_residual = _sm90_fusion_enabled(
+            envs.SGLANG_OPT_NEMOTRON_SHORTCUT_FUSED_WIDE_RESIDUAL
+        )
 
     def get_input_embeddings(self) -> VocabParallelEmbedding:
         return self.embed_tokens
@@ -799,6 +952,18 @@ class NemotronShortcutTextModel(nn.Module):
         streams = input_embeds.repeat(1, self.num_streams).to(self.residual_dtype)
         for layer in self.layers:
             streams = layer(streams, forward_batch)
+        if streams.is_cuda and self._use_fused_wide_residual:
+            from sglang.kernels.ops.layernorm.nemotron_shortcut_wide_residual import (
+                wide_residual_read_rmsnorm_triton,
+            )
+
+            return wide_residual_read_rmsnorm_triton(
+                streams=streams,
+                num_streams=self.residual_readout.num_streams,
+                read_logit=self.residual_readout.logit,
+                norm_weight=self.norm.weight,
+                eps=self.norm.variance_epsilon,
+            )
         return self.norm(self.residual_readout(streams))
 
 
