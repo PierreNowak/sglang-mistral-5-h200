@@ -2938,6 +2938,13 @@ class Envs:
     SGLANG_OPT_ERNIE5_5_FUSE_INEXACT = EnvBool(True)
 
     # ===================================================================
+    # Nemotron Shortcut / Mistral 5
+    # ===================================================================
+    SGLANG_OPT_NEMOTRON_SHORTCUT_FUSED_WIDE_RESIDUAL = EnvBool(True)
+    SGLANG_OPT_NEMOTRON_SHORTCUT_FUSED_ROUTER = EnvBool(True)
+    SGLANG_OPT_CLAMPED_RELU2_TRITON = EnvBool(True)
+
+    # ===================================================================
     # Symmetric memory
     # ===================================================================
     SGLANG_SYMM_MEM_PREALLOC_GB_SIZE = EnvInt(-1)
