@@ -208,6 +208,24 @@ def _load_prefill_module(
     )
 
 
+def _has_prefill_workspace(
+    *,
+    device: torch.device,
+    hidden_size: int,
+    intermediate_size: int,
+    expert_cap: int,
+    top_k: int,
+) -> bool:
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    return (
+        dev_idx,
+        hidden_size,
+        intermediate_size,
+        expert_cap,
+        top_k,
+    ) in _PREFILL_WS_CACHE
+
+
 def _get_prefill_workspace(
     *,
     device: torch.device,
@@ -492,11 +510,18 @@ def run_sm90_mxfp4_xdec_moe(
         return torch.empty(
             (0, state.hidden_size), dtype=torch.bfloat16, device=x.device
         )
-    ids = topk_ids.to(torch.int32).contiguous()
-    tw = topk_weights.to(torch.float32)
+    ids = (
+        topk_ids
+        if topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()
+        else topk_ids.to(torch.int32).contiguous()
+    )
+    tw = (
+        topk_weights
+        if topk_weights.dtype == torch.float32 and topk_weights.is_contiguous()
+        else topk_weights.to(torch.float32).contiguous()
+    )
     if routed_scaling_factor is not None and float(routed_scaling_factor) != 1.0:
         tw = tw * float(routed_scaling_factor)
-    tw = tw.contiguous()
 
     out = torch.empty((M, state.hidden_size), dtype=torch.bfloat16, device=x.device)
     ws, ctr = _get_workspace(
@@ -507,7 +532,16 @@ def run_sm90_mxfp4_xdec_moe(
         state.prefill_mod is not None
         and envs.SGLANG_OPT_SM90_MXFP4_W4A16_PREFILL.get()
         and M >= _PREFILL_MIN_M
-        and not torch.cuda.is_current_stream_capturing()
+        and (
+            not torch.cuda.is_current_stream_capturing()
+            or _has_prefill_workspace(
+                device=x.device,
+                hidden_size=state.hidden_size,
+                intermediate_size=state.intermediate_size,
+                expert_cap=state.expert_cap,
+                top_k=ids.shape[1],
+            )
+        )
     ):
         xt, h, maps, recv, rev, ucnt, pctr, max_m, chunk, plan_buf = (
             _get_prefill_workspace(

@@ -963,7 +963,17 @@ def _run_sparse_mqa(
             num_stages=2,
         )
 
-    num_dv_tiles = _HEAD_DIM // _MERGE_BLOCK_DV
+    base_merge_ctas = s_q * num_head_groups
+    if base_merge_ctas < 16:
+        merge_block_dv = 16
+        merge_warps = 2
+    elif base_merge_ctas < 32:
+        merge_block_dv = 32
+        merge_warps = 2
+    else:
+        merge_block_dv = _MERGE_BLOCK_DV
+        merge_warps = 4
+    num_dv_tiles = _HEAD_DIM // merge_block_dv
     _sparse_mqa_merge_kernel[(s_q, num_head_groups, num_dv_tiles)](
         mid_out,
         mid_lse,
@@ -984,8 +994,8 @@ def _run_sparse_mqa(
         lse.stride(1),
         NUM_KV_SPLITS=num_splits,
         BLOCK_H=block_h,
-        BLOCK_DV_TILE=_MERGE_BLOCK_DV,
-        num_warps=4,
+        BLOCK_DV_TILE=merge_block_dv,
+        num_warps=merge_warps,
     )
     return out, max_logits, lse
 

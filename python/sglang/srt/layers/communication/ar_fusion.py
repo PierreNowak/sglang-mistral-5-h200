@@ -317,3 +317,44 @@ def all_reduce_sandwich_norm(
     return fused_all_reduce.push.all_reduce_sandwich_norm(
         *args, cluster_size=cluster_size
     )
+
+
+def all_reduce_wide_residual(
+    comm: Communicator,
+    partial: torch.Tensor,
+    streams: torch.Tensor,
+    write_scale: torch.Tensor,
+    retention: torch.Tensor,
+    read_weight1: torch.Tensor,
+    norm_weight1: torch.Tensor,
+    eps1: float,
+    *,
+    extra_update: Optional[torch.Tensor] = None,
+    read_weight2: Optional[torch.Tensor] = None,
+    norm_weight2: Optional[torch.Tensor] = None,
+    eps2: float = 1e-6,
+    inplace: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """Fused TP push all-reduce + WideResidual write + 1 or 2 weighted reads + RMSNorm."""
+    num_tokens, hidden_size = partial.shape
+    out_streams, out1, _, _, out2 = fused_all_reduce.push.all_reduce_wide_residual(
+        comm,
+        partial,
+        streams,
+        write_scale,
+        retention,
+        read_weight1,
+        norm_weight1,
+        eps1,
+        cluster_size=get_cluster_size(hidden_size),
+        two_shot=_two_shot(comm.world_size, num_tokens),
+        extra_update=extra_update,
+        read_weight2=read_weight2,
+        norm_weight2=norm_weight2,
+        eps2=eps2,
+        store_normed1=True,
+        quantize1=False,
+        inplace=inplace,
+    )
+    assert out1 is not None
+    return out_streams, out1, out2

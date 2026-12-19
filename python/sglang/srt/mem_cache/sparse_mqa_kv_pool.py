@@ -34,12 +34,15 @@ from typing import List, Optional
 import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.environ import envs
+from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
 from sglang.srt.mem_cache.memory_pool import (
     GB,
     HybridLinearKVPool,
     MambaPool,
     MLATokenToKVPool,
 )
+from sglang.srt.runtime_context import get_platform
 
 SPARSE_MQA_HEAD_DIM = 256
 FP8_ROW_BYTES = 2 * SPARSE_MQA_HEAD_DIM + 4 * (2 * SPARSE_MQA_HEAD_DIM // 128)
@@ -152,6 +155,7 @@ class SparseMqaTokenToKVPool(HybridLinearKVPool):
             )
         self.index_k_buffer_pool = list(index_k.unbind(0))
         self.mem_usage = self.get_kv_size_bytes() / GB
+        self._use_fused_index_k_store = _fused_index_store_enabled()
 
     def get_kv_rows(self, layer_id: int) -> torch.Tensor:
         """``[slots, 1, 512]`` bf16 or ``[slots, 1, 528]`` uint8, by KV slot."""
@@ -188,16 +192,28 @@ class SparseMqaTokenToKVPool(HybridLinearKVPool):
     def set_index_k_buffer(
         self, layer_id: int, loc: torch.Tensor, index_k: torch.Tensor
     ) -> None:
-        _store_fp8_index_k(
-            self.index_k_buffer_pool[self._transfer_full_attention_id(layer_id)],
-            loc,
-            index_k,
-        )
+        buf = self.index_k_buffer_pool[self._transfer_full_attention_id(layer_id)]
+        if self._use_fused_index_k_store and index_k.is_cuda:
+            from sglang.kernels.ops.attention.dsa.sparse_mqa_store import (
+                store_fp8_index_k_triton,
+            )
+
+            store_fp8_index_k_triton(buf, loc, index_k)
+            return
+        _store_fp8_index_k(buf, loc, index_k)
 
     def get_kv_size_bytes(self):
         return super().get_kv_size_bytes() + sum(
             t.numel() * t.element_size() for t in self.index_k_buffer_pool
         )
+
+
+def _fused_index_store_enabled() -> bool:
+    return (
+        bool(get_platform().is_sm90)
+        and envs.SGLANG_OPT_SPARSE_MQA_FUSED_STORE.get()
+        and not batch_invariant_or_deterministic()
+    )
 
 
 def _store_fp8_index_k(

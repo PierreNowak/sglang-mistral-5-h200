@@ -210,10 +210,10 @@ class TestSm90Mxfp4W4A16Moe(CustomTestCase):
             self.assertLess(rel, 0.015, f"m={m}: cos={cos} rel={rel}")
 
     def test_nano_shape_decode_chunked_and_prefill(self):
-        self._run_shape(768, 4096, 512, [0, 1, 4, 64, 600, 1024])
+        self._run_shape(768, 4096, 512, [0, 1, 4, 16, 17, 64, 600, 1024])
 
     def test_flash_shape_decode_and_prefill(self):
-        self._run_shape(1536, 7168, 64, [0, 1, 4, 64, 1024])
+        self._run_shape(1536, 7168, 64, [0, 1, 4, 16, 17, 64, 1024])
 
     def test_deterministic_auto_fallback_and_zero_dual_storage_gate(self):
         layer = torch.nn.Module()

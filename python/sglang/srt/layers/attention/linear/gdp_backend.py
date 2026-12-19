@@ -20,6 +20,7 @@ last update. The conv input row is packed Householder-major as
 
 from __future__ import annotations
 
+import itertools
 from typing import Optional
 
 import msgspec
@@ -32,17 +33,25 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
+from sglang.srt.layers.attention.linear.kernels.state_pool_io import (
+    ArenaVerifyIndices,
+    arena_state_pool,
+    arena_verify_indices,
+)
 from sglang.srt.layers.attention.linear.utils import (
     build_verify_intermediate_state_indices,
     select_verify_intermediate_state_indices,
 )
+from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+from sglang.srt.mem_cache.kv.layout.parts import ADDRESS_GRANULE_BYTES
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     mamba_track_aligned_len,
 )
 from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.runtime_context import mamba_cache_chunk_size
+from sglang.srt.runtime_context import get_platform, mamba_cache_chunk_size
+from sglang.srt.utils.device import async_h2d, async_h2d_tensor
 
 
 def gdp_split_conv_output(
@@ -95,6 +104,8 @@ def gdp_prefill_flashinfer(
     cache_indices: torch.Tensor,
     query_start_loc: torch.Tensor,
     backend: str,
+    cu_seqlens_cpu: Optional[torch.Tensor] = None,
+    use_qk_l2norm_in_kernel: bool = True,
 ) -> torch.Tensor:
     """FlashInfer ``chunk_gated_delta_product``; reads and writes the pool
     slots in place."""
@@ -112,7 +123,8 @@ def gdp_prefill_flashinfer(
         output_final_state=True,
         output_state=ssm_states,
         cu_seqlens=query_start_loc.to(torch.int32),
-        use_qk_l2norm_in_kernel=True,
+        cu_seqlens_cpu=cu_seqlens_cpu,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
         state_indices=cache_indices.to(torch.int32).contiguous(),
         backend=backend,
     )
@@ -174,6 +186,30 @@ def _seed_gdp_verify_states(
     flat[base] = ssm_states[slots_clamped]
 
 
+def _arena_zero_seed_enabled() -> bool:
+    return (
+        bool(get_platform().is_sm90)
+        and envs.SGLANG_OPT_GDP_ARENA_ZERO_SEED.get()
+        and not batch_invariant_or_deterministic()
+    )
+
+
+def _fused_conv_split_enabled() -> bool:
+    return (
+        bool(get_platform().is_sm90)
+        and envs.SGLANG_OPT_GDP_FUSED_CONV_SPLIT.get()
+        and not batch_invariant_or_deterministic()
+    )
+
+
+def _verify_vsplit_enabled() -> bool:
+    return (
+        bool(get_platform().is_sm90)
+        and envs.SGLANG_OPT_GDP_VERIFY_VSPLIT.get()
+        and not batch_invariant_or_deterministic()
+    )
+
+
 def gdp_verify_flashinfer(
     *,
     layer: RadixLinearAttention,
@@ -190,6 +226,8 @@ def gdp_verify_flashinfer(
     precomputed: Optional[
         tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
     ] = None,
+    arena_indices: Optional[ArenaVerifyIndices] = None,
+    use_vsplit: bool = False,
 ) -> torch.Tensor:
     """Target verify of ``T`` chained draft tokens per row. The state after
     token ``t`` lands in ``scratch[scratch_rows[b], t]``; the live pool slot is
@@ -199,6 +237,58 @@ def gdp_verify_flashinfer(
     num_tokens, n, num_heads, head_k_dim = key.shape
     batch = num_tokens // num_draft_tokens
     head_v_dim = value.shape[-1]
+    if arena_indices is not None and num_draft_tokens > 1:
+        pool = arena_state_pool(ssm_states, arena_indices.granule)
+        q_v = query.view(batch, num_draft_tokens, num_heads, head_k_dim)
+        k_v = key.view(batch, num_draft_tokens, n, num_heads, head_k_dim)
+        v_v = value.view(batch, num_draft_tokens, n, num_heads, head_v_dim)
+        a_v = a.view(batch, num_draft_tokens, num_heads)
+        b_v = b.view(batch, num_draft_tokens, n, num_heads)
+        if use_vsplit:
+            from sglang.kernels.ops.attention.gdp_verify_vsplit import (
+                can_use_gdp_verify_vsplit,
+                gdp_verify_vsplit_triton,
+            )
+
+            if can_use_gdp_verify_vsplit(
+                batch=batch,
+                num_heads=num_heads,
+                head_k_dim=head_k_dim,
+                head_v_dim=head_v_dim,
+                num_draft_tokens=num_draft_tokens,
+                pool=pool,
+                query=q_v,
+                key=k_v,
+                value=v_v,
+            ):
+                out = gdp_verify_vsplit_triton(
+                    q=q_v,
+                    k=k_v,
+                    v=v_v,
+                    a=a_v,
+                    b=b_v,
+                    a_log=layer.A_log,
+                    dt_bias=layer.dt_bias,
+                    pool=pool,
+                    initial_state_indices=arena_indices.committed,
+                    ssm_state_indices=arena_indices.scratch,
+                )
+                return out.view(num_tokens, num_heads, head_v_dim)
+        out, _ = cake_gated_delta_product_mtp(
+            q=q_v,
+            k=k_v,
+            v=v_v,
+            initial_state=pool,
+            initial_state_indices=arena_indices.committed,
+            A_log=layer.A_log,
+            a=a_v,
+            dt_bias=layer.dt_bias,
+            b=b_v,
+            ssm_state_indices=arena_indices.scratch,
+            disable_state_update=False,
+            use_qk_l2norm=True,
+        )
+        return out.view(num_tokens, num_heads, head_v_dim)
     flat = scratch.view(-1, *scratch.shape[2:])
     if precomputed is not None:
         base, slots_clamped, init_indices, ssm_indices = precomputed
@@ -259,6 +349,53 @@ class GDPTrackPlan(msgspec.Struct, frozen=True):
     split_dst: Optional[torch.Tensor]
     second_tokens: Optional[torch.Tensor]
     second_cu_seqlens: Optional[torch.Tensor]
+    first_cu_seqlens_cpu: Optional[torch.Tensor] = None
+    second_cu_seqlens_cpu: Optional[torch.Tensor] = None
+    # One-row extend that splits: the cut, so the two passes read contiguous
+    # token slices instead of gathered copies.
+    split_cut: Optional[int] = None
+
+
+def _build_extend_cu_seqlens_cpu(
+    forward_batch: ForwardBatch, *, enabled: bool
+) -> Optional[torch.Tensor]:
+    """Host int32 cumulative sequence lengths for FlashInfer GDP prefill.
+
+    Mirrors ``MambaAttnBackendBase._forward_metadata`` guards: only trusts
+    ``extend_seq_lens_cpu`` when length matches ``batch_size``, TBO is not
+    splitting the batch, and the CUDA stream is not capturing a graph.
+    """
+    if not enabled:
+        return None
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return None
+    extend_lens = forward_batch.extend_seq_lens_cpu
+    if (
+        extend_lens is None
+        or len(extend_lens) != forward_batch.batch_size
+        or forward_batch.tbo_parent_token_range is not None
+    ):
+        return None
+    return torch.tensor(
+        list(itertools.accumulate(extend_lens, initial=0)),
+        dtype=torch.int32,
+    )
+
+
+def _cpu_cu_seqlens_enabled() -> bool:
+    return (
+        bool(get_platform().is_sm90)
+        and envs.SGLANG_OPT_GDP_CPU_CU_SEQLENS.get()
+        and not batch_invariant_or_deterministic()
+    )
+
+
+def _fused_prefill_prep_enabled() -> bool:
+    return (
+        bool(get_platform().is_sm90)
+        and envs.SGLANG_OPT_GDP_FUSED_PREFILL_PREP.get()
+        and not batch_invariant_or_deterministic()
+    )
 
 
 def build_gdp_track_plan(
@@ -274,7 +411,7 @@ def build_gdp_track_plan(
     device = cache_indices.device
 
     def rows_tensor(rows: list[int]) -> Optional[torch.Tensor]:
-        return torch.tensor(rows, dtype=torch.int64).to(device) if rows else None
+        return async_h2d(rows, dtype=torch.int64, device=device) if rows else None
 
     def slots(rows):
         idx = rows_tensor(rows)
@@ -296,6 +433,7 @@ def build_gdp_track_plan(
             split[row] = cut
 
     first_tokens = first_cu = second_tokens = second_cu = None
+    first_cu_cpu = second_cu_cpu = None
     if split:
         first, first_lens, second, second_lens = [], [], [], []
         for row, length in enumerate(extend_lens):
@@ -306,13 +444,14 @@ def build_gdp_track_plan(
                 second.append(torch.arange(starts[row] + cut, starts[row + 1]))
                 second_lens.append(length - cut)
 
-        def cu(lens):
-            return torch.tensor([0] + lens, dtype=torch.int32).cumsum(0).to(device)
-
-        first_tokens = torch.cat(first).to(device)
-        first_cu = cu(first_lens).to(torch.int32)
-        second_tokens = torch.cat(second).to(device)
-        second_cu = cu(second_lens).to(torch.int32)
+        first_acc = list(itertools.accumulate(first_lens, initial=0))
+        second_acc = list(itertools.accumulate(second_lens, initial=0))
+        first_cu_cpu = torch.tensor(first_acc, dtype=torch.int32)
+        second_cu_cpu = torch.tensor(second_acc, dtype=torch.int32)
+        first_tokens = async_h2d_tensor(torch.cat(first), device)
+        first_cu = async_h2d(first_acc, dtype=torch.int32, device=device)
+        second_tokens = async_h2d_tensor(torch.cat(second), device)
+        second_cu = async_h2d(second_acc, dtype=torch.int32, device=device)
     split_rows = list(split)
     pre_src, pre_dst = slots(pre)
     post_src, post_dst = slots(post)
@@ -329,6 +468,9 @@ def build_gdp_track_plan(
         split_dst=split_dst,
         second_tokens=second_tokens,
         second_cu_seqlens=second_cu,
+        first_cu_seqlens_cpu=first_cu_cpu,
+        second_cu_seqlens_cpu=second_cu_cpu,
+        split_cut=split[0] if len(extend_lens) == 1 and 0 in split else None,
     )
 
 
@@ -350,29 +492,48 @@ class GDPAttnBackend(MambaAttnBackendBase):
             )
         )
         self.track_plan: Optional[GDPTrackPlan] = None
+        self._extend_cu_seqlens_cpu: Optional[torch.Tensor] = None
         self._verify_index_cache: Optional[tuple] = None
+        self._arena_zero_seed_enabled = _arena_zero_seed_enabled()
+        self._fused_conv_split_enabled = _fused_conv_split_enabled()
+        self._verify_vsplit_enabled = _verify_vsplit_enabled()
+        self._use_cpu_cu_seqlens = _cpu_cu_seqlens_enabled()
+        self._use_fused_prefill_prep = (
+            self.prefill_backend == "cake" and _fused_prefill_prep_enabled()
+        )
 
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
     ):
         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
         self.track_plan = None
+        self._extend_cu_seqlens_cpu = None
         self._verify_index_cache = None
 
-    def init_forward_metadata_capture_cuda_graph(self, *args, **kwargs):
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        # Warmup and capture share one metadata object: clear any previous build
+        # so graph capture records fresh arena indices.
+        super().init_forward_metadata_in_graph(forward_batch)
+        self._extend_cu_seqlens_cpu = None
         self._verify_index_cache = None
-        return super().init_forward_metadata_capture_cuda_graph(*args, **kwargs)
-
-    def init_forward_metadata_replay_cuda_graph(self, *args, **kwargs):
-        self._verify_index_cache = None
-        return super().init_forward_metadata_replay_cuda_graph(*args, **kwargs)
+        if self.forward_metadata is not None:
+            self.forward_metadata.arena_verify_indices = None
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         super().init_forward_metadata(forward_batch)
         self.track_plan = None
+        self._extend_cu_seqlens_cpu = None
         self._verify_index_cache = None
         metadata = self.forward_metadata
         mode = forward_batch.forward_mode
+        if (
+            not self.is_draft_worker
+            and mode.is_extend()
+            and not mode.is_target_verify()
+        ):
+            self._extend_cu_seqlens_cpu = _build_extend_cu_seqlens_cpu(
+                forward_batch, enabled=self._use_cpu_cu_seqlens
+            )
         if (
             self.is_draft_worker
             or not metadata.has_mamba_track_mask
@@ -485,14 +646,33 @@ class GDPAttnBackend(MambaAttnBackendBase):
             query_start_loc=query_start_loc,
             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
         ).transpose(0, 1)[: mixed_qkv.shape[0]]
-        query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
-        alpha, beta = gdp_gates(
-            A_log=layer.A_log,
-            dt_bias=layer.dt_bias,
-            a=a,
-            b=b,
-            num_householder=self.num_householder,
-        )
+        if self._use_fused_prefill_prep and mixed.is_cuda:
+            from sglang.kernels.ops.attention.gdp_prefill_prep import (
+                gdp_gates_triton,
+                gdp_unpack_and_l2norm_triton,
+            )
+
+            query, key, value = gdp_unpack_and_l2norm_triton(
+                mixed, **self._layer_dims(layer)
+            )
+            alpha, beta = gdp_gates_triton(
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                a=a,
+                b=b,
+                num_householder=self.num_householder,
+            )
+            use_qk_l2norm_in_kernel = False
+        else:
+            query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
+            alpha, beta = gdp_gates(
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                a=a,
+                b=b,
+                num_householder=self.num_householder,
+            )
+            use_qk_l2norm_in_kernel = True
         if plan is not None and plan.pre_src is not None:
             ssm_states[plan.pre_dst] = ssm_states[plan.pre_src]
         if plan is None or plan.first_tokens is None:
@@ -505,14 +685,57 @@ class GDPAttnBackend(MambaAttnBackendBase):
                 ssm_states,
                 cache_indices,
                 query_start_loc,
+                cu_seqlens_cpu=self._extend_cu_seqlens_cpu,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
             )
         else:
             out = self._prefill_split(
-                query, key, value, alpha, beta, ssm_states, cache_indices, plan
+                query,
+                key,
+                value,
+                alpha,
+                beta,
+                ssm_states,
+                cache_indices,
+                plan,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
             )
         if plan is not None and plan.post_src is not None:
             ssm_states[plan.post_dst] = ssm_states[plan.post_src]
         return out.unsqueeze(0)
+
+    def _arena_verify_indices(
+        self,
+        layer_id: int,
+        cache_indices: torch.Tensor,
+        scratch_rows: torch.Tensor,
+        batch: int,
+        num_draft_tokens: int,
+    ) -> Optional[ArenaVerifyIndices]:
+        """This layer's arena slots for FlashInfer verify without state seeding,
+        built once per forward on ``self.forward_metadata.arena_verify_indices``."""
+        if not self._arena_zero_seed_enabled or num_draft_tokens <= 1:
+            return None
+        metadata = self.forward_metadata
+        state = self.state_layer(layer_id)
+        if metadata.arena_verify_indices is None:
+            cache = state.view.mamba_cache
+            if (
+                cache.intermediate_ssm is None
+                or cache.temporal.untyped_storage().data_ptr()
+                != cache.intermediate_ssm.untyped_storage().data_ptr()
+                or cache.temporal.dtype != cache.intermediate_ssm.dtype
+            ):
+                return None
+            metadata.arena_verify_indices = arena_verify_indices(
+                cache.temporal,
+                cache.intermediate_ssm,
+                cache_indices[:batch],
+                scratch_rows[:batch],
+                num_draft_tokens,
+                ADDRESS_GRANULE_BYTES,
+            )
+        return metadata.arena_verify_indices.layer(state.view_layer_id)
 
     def _forward_target_verify(self, layer, forward_batch, mixed_qkv, a, b):
         metadata = self.forward_metadata
@@ -523,7 +746,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
         num_draft_tokens = forward_batch.spec_info.draft_token_num
         batch = mixed_qkv.shape[0] // num_draft_tokens
         precomputed = None
-        if envs.SGLANG_OPT_GDP_FUSED_VERIFY_SEED.get():
+        if envs.SGLANG_OPT_GDP_FUSED_VERIFY_SEED.get() or self._arena_zero_seed_enabled:
             cache_key = (
                 id(forward_batch),
                 batch,
@@ -548,12 +771,15 @@ class GDPAttnBackend(MambaAttnBackendBase):
                     slots >= 0,
                     self.req_to_token_pool.size,
                 )
-                base = scratch_rows[:batch].to(torch.int64) * num_draft_tokens
-                slots_clamped = slots.clamp(min=0).long()
-                steps = torch.arange(num_draft_tokens, device=base.device)
-                init_indices = torch.where(slots >= 0, base, -1).to(torch.int32)
-                ssm_indices = (base[:, None] + steps).to(torch.int32)
-                precomputed = (base, slots_clamped, init_indices, ssm_indices)
+                if self._arena_zero_seed_enabled and num_draft_tokens > 1:
+                    precomputed = None
+                else:
+                    base = scratch_rows[:batch].to(torch.int64) * num_draft_tokens
+                    slots_clamped = slots.clamp(min=0).long()
+                    steps = torch.arange(num_draft_tokens, device=base.device)
+                    init_indices = torch.where(slots >= 0, base, -1).to(torch.int32)
+                    ssm_indices = (base[:, None] + steps).to(torch.int32)
+                    precomputed = (base, slots_clamped, init_indices, ssm_indices)
                 self._verify_index_cache = (
                     cache_key,
                     (scratch_rows, precomputed),
@@ -566,18 +792,65 @@ class GDPAttnBackend(MambaAttnBackendBase):
                 cache_indices[:batch] >= 0,
                 self.req_to_token_pool.size,
             )
-        mixed = causal_conv1d_update(
-            mixed_qkv.view(batch, num_draft_tokens, -1).transpose(1, 2),
-            layer_cache.conv[0],
-            layer.conv_weights,
-            layer.bias,
-            layer.activation,
-            conv_state_indices=cache_indices[:batch],
-            intermediate_conv_window=layer_cache.intermediate_conv_window[0],
-            intermediate_state_indices=scratch_rows[:batch],
+        arena_indices = self._arena_verify_indices(
+            layer.layer_id,
+            cache_indices,
+            scratch_rows,
+            batch,
+            num_draft_tokens,
         )
-        mixed = mixed.transpose(1, 2).reshape(mixed_qkv.shape[0], -1)
-        query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
+        if self._fused_conv_split_enabled:
+            from sglang.kernels.ops.attention.gdp_conv_split import (
+                can_use_gdp_conv_split,
+                causal_conv1d_update_gdp_split,
+            )
+
+            if can_use_gdp_conv_split(
+                mixed_qkv,
+                layer.conv_weights,
+                layer.bias,
+                layer.activation,
+                layer_cache.intermediate_conv_window[0],
+            ):
+                query, key, value = causal_conv1d_update_gdp_split(
+                    mixed_qkv,
+                    layer_cache.conv[0],
+                    layer.conv_weights,
+                    conv_state_indices=cache_indices[:batch],
+                    intermediate_conv_window=layer_cache.intermediate_conv_window[0],
+                    intermediate_state_indices=scratch_rows[:batch],
+                    batch=batch,
+                    num_draft_tokens=num_draft_tokens,
+                    **self._layer_dims(layer),
+                )
+            else:
+                mixed = causal_conv1d_update(
+                    mixed_qkv.view(batch, num_draft_tokens, -1).transpose(1, 2),
+                    layer_cache.conv[0],
+                    layer.conv_weights,
+                    layer.bias,
+                    layer.activation,
+                    conv_state_indices=cache_indices[:batch],
+                    intermediate_conv_window=layer_cache.intermediate_conv_window[0],
+                    intermediate_state_indices=scratch_rows[:batch],
+                )
+                mixed = mixed.transpose(1, 2).reshape(mixed_qkv.shape[0], -1)
+                query, key, value = gdp_split_conv_output(
+                    mixed, **self._layer_dims(layer)
+                )
+        else:
+            mixed = causal_conv1d_update(
+                mixed_qkv.view(batch, num_draft_tokens, -1).transpose(1, 2),
+                layer_cache.conv[0],
+                layer.conv_weights,
+                layer.bias,
+                layer.activation,
+                conv_state_indices=cache_indices[:batch],
+                intermediate_conv_window=layer_cache.intermediate_conv_window[0],
+                intermediate_state_indices=scratch_rows[:batch],
+            )
+            mixed = mixed.transpose(1, 2).reshape(mixed_qkv.shape[0], -1)
+            query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
         return gdp_verify_flashinfer(
             layer=layer,
             query=query,
@@ -591,10 +864,23 @@ class GDPAttnBackend(MambaAttnBackendBase):
             scratch_rows=scratch_rows,
             num_draft_tokens=num_draft_tokens,
             precomputed=precomputed,
+            arena_indices=arena_indices,
+            use_vsplit=self._verify_vsplit_enabled,
         )
 
     def _prefill(
-        self, query, key, value, alpha, beta, ssm_states, cache_indices, cu_seqlens
+        self,
+        query,
+        key,
+        value,
+        alpha,
+        beta,
+        ssm_states,
+        cache_indices,
+        cu_seqlens,
+        *,
+        cu_seqlens_cpu: Optional[torch.Tensor] = None,
+        use_qk_l2norm_in_kernel: bool = True,
     ) -> torch.Tensor:
         return gdp_prefill_flashinfer(
             query=query,
@@ -606,14 +892,59 @@ class GDPAttnBackend(MambaAttnBackendBase):
             cache_indices=cache_indices,
             query_start_loc=cu_seqlens,
             backend=self.prefill_backend,
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
         )
 
     def _prefill_split(
-        self, query, key, value, alpha, beta, ssm_states, cache_indices, plan
+        self,
+        query,
+        key,
+        value,
+        alpha,
+        beta,
+        ssm_states,
+        cache_indices,
+        plan,
+        *,
+        use_qk_l2norm_in_kernel: bool = True,
     ) -> torch.Tensor:
         beta = beta.view(query.shape[0], self.num_householder, -1)
+        use_cpu = self._use_cpu_cu_seqlens and not (
+            query.is_cuda and torch.cuda.is_current_stream_capturing()
+        )
+        first_cu_cpu = plan.first_cu_seqlens_cpu if use_cpu else None
+        second_cu_cpu = plan.second_cu_seqlens_cpu if use_cpu else None
+        if plan.split_cut is not None:
+            cut = plan.split_cut
+            first = self._prefill(
+                query[:cut],
+                key[:cut],
+                value[:cut],
+                alpha[:cut],
+                beta[:cut].flatten(0, 1),
+                ssm_states,
+                cache_indices,
+                plan.first_cu_seqlens,
+                cu_seqlens_cpu=first_cu_cpu,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            )
+            ssm_states[plan.split_dst] = ssm_states[plan.split_src]
+            second = self._prefill(
+                query[cut:],
+                key[cut:],
+                value[cut:],
+                alpha[cut:],
+                beta[cut:].flatten(0, 1),
+                ssm_states,
+                plan.split_src,
+                plan.second_cu_seqlens,
+                cu_seqlens_cpu=second_cu_cpu,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            )
+            return torch.cat((first, second))
 
-        def run(tokens, slots, cu_seqlens):
+        def run(tokens, slots, cu_seqlens, cu_seqlens_cpu):
             return self._prefill(
                 query.index_select(0, tokens),
                 key.index_select(0, tokens),
@@ -623,14 +954,16 @@ class GDPAttnBackend(MambaAttnBackendBase):
                 ssm_states,
                 slots,
                 cu_seqlens,
+                cu_seqlens_cpu=cu_seqlens_cpu,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
             )
 
         out = query.new_empty(query.shape[0], value.shape[2], value.shape[3])
         out[plan.first_tokens] = run(
-            plan.first_tokens, cache_indices, plan.first_cu_seqlens
+            plan.first_tokens, cache_indices, plan.first_cu_seqlens, first_cu_cpu
         )
         ssm_states[plan.split_dst] = ssm_states[plan.split_src]
         out[plan.second_tokens] = run(
-            plan.second_tokens, plan.split_src, plan.second_cu_seqlens
+            plan.second_tokens, plan.split_src, plan.second_cu_seqlens, second_cu_cpu
         )
         return out
