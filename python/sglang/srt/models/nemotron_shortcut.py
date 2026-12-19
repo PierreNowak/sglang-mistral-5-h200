@@ -1341,6 +1341,12 @@ class NemotronShortcutTextModel(nn.Module):
                 "through load_weights() or post_load_weights() instead of direct tensor update."
             )
 
+    @property
+    def supports_hybrid_prefill_graph(self) -> bool:
+        return _sm90_fusion_enabled(
+            envs.SGLANG_OPT_MISTRAL5_BREAKABLE_PREFILL_CG
+        ) and is_mistral_large_5_text_config(self.config)
+
     def _request_ar_wide_residual_lease(self, config: PretrainedConfig):
         parallel = get_parallel()
         if (
@@ -1540,10 +1546,17 @@ class NemotronShortcutTextModel(nn.Module):
 
     def forward(
         self,
-        input_ids: torch.Tensor,
-        forward_batch: ForwardBatch,
+        input_ids: Optional[torch.Tensor],
+        positions: Optional[torch.Tensor] = None,
+        forward_batch: Optional[ForwardBatch] = None,
         input_embeds: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if isinstance(positions, ForwardBatch):
+            if forward_batch is not None and input_embeds is None:
+                input_embeds = forward_batch
+            forward_batch = positions
+            positions = None
+        assert forward_batch is not None
         if input_embeds is None:
             input_embeds = self.embed_tokens(input_ids)
         comm = self._prepare_ar_wide_residual_comm(input_embeds, forward_batch)

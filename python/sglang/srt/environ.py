@@ -2959,6 +2959,7 @@ class Envs:
     SGLANG_OPT_GDP_FUSED_IN_PROJ_SPLIT = EnvBool(True)
     SGLANG_OPT_GDP_FUSED_CONV_SPLIT = EnvBool(True)
     SGLANG_OPT_SM90_SOFTMAX_JIT = EnvBool(True)
+    SGLANG_OPT_MISTRAL5_BREAKABLE_PREFILL_CG = EnvBool(True)
 
     # ===================================================================
     # Symmetric memory
