@@ -73,8 +73,11 @@ class SparseMqaForwardMetadata(msgspec.Struct, frozen=True):
     req_pool_i32: torch.Tensor  # int32 [bs]
     page_table: torch.Tensor  # int32 [bs, num_pages]
     score_width: int
+    topk_lens: torch.Tensor | None = None  # int32 [rows]
     causal_slots: torch.Tensor | None = None
     mqa_schedules: tuple[torch.Tensor, ...] | None = None
+    chunk_block_tables: tuple[torch.Tensor, ...] | None = None
+    chunk_row_to_batch: tuple[torch.Tensor, ...] | None = None
 
 
 def _fast_topk_enabled() -> bool:
@@ -210,6 +213,7 @@ class SparseMqaAttnBackend(AttentionBackend):
             self.req_to_token[:, ::INDEX_PAGE][forward_batch.req_pool_indices]
             // INDEX_PAGE
         )
+        topk_lens = rows.context_lens.clamp(max=self.index_topk)
         capturing = torch.cuda.is_current_stream_capturing()
         max_ctx = None if capturing else self._eager_max_ctx
         if max_ctx is not None and max_ctx <= self.index_topk:
@@ -229,6 +233,7 @@ class SparseMqaAttnBackend(AttentionBackend):
                 req_pool_i32=req_pool_i32,
                 page_table=page_table,
                 score_width=self.score_width,
+                topk_lens=topk_lens,
                 causal_slots=causal_slots,
             )
             return
@@ -241,22 +246,31 @@ class SparseMqaAttnBackend(AttentionBackend):
         )
 
         metadata_fn = resolve_paged_mqa_logits_metadata_fn()
-        schedules = tuple(
-            metadata_fn(
-                rows.context_lens[start : min(num_rows, start + self.num_sms)].view(
-                    -1, 1
-                ),
-                INDEX_PAGE,
-                self.num_sms,
+        schedules = []
+        chunk_block_tables = []
+        chunk_row_to_batch = []
+        requests_i64 = rows.requests.to(torch.int64)
+        for start in range(0, num_rows, self.num_sms):
+            end = min(num_rows, start + self.num_sms)
+            chunk_req = requests_i64[start:end]
+            schedules.append(
+                metadata_fn(
+                    rows.context_lens[start:end].view(-1, 1),
+                    INDEX_PAGE,
+                    self.num_sms,
+                )
             )
-            for start in range(0, num_rows, self.num_sms)
-        )
+            chunk_block_tables.append(page_table.index_select(0, chunk_req))
+            chunk_row_to_batch.append(req_pool_i32.index_select(0, chunk_req))
         self.forward_metadata = SparseMqaForwardMetadata(
             rows=rows,
             req_pool_i32=req_pool_i32,
             page_table=page_table,
             score_width=score_width,
-            mqa_schedules=schedules,
+            topk_lens=topk_lens,
+            mqa_schedules=tuple(schedules),
+            chunk_block_tables=tuple(chunk_block_tables),
+            chunk_row_to_batch=tuple(chunk_row_to_batch),
         )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
@@ -368,13 +382,18 @@ class SparseMqaAttnBackend(AttentionBackend):
         )
         q = q.reshape(num_rows, layer.tp_q_head_num, SPARSE_MQA_HEAD_DIM)
         out = q.new_empty(num_rows, layer.tp_q_head_num, SPARSE_MQA_HEAD_DIM)
+        topk_lens = (
+            meta.topk_lens
+            if meta is not None and meta.topk_lens is not None
+            else rows.context_lens.clamp(max=self.index_topk)
+        )
         self._attend(
             q.contiguous(),
             self.token_to_kv_pool.get_kv_rows(layer.layer_id),
             slots.unsqueeze(1),
             layer.scaling,
             None,
-            rows.context_lens.clamp(max=self.index_topk),
+            topk_lens,
             out,
         )
         return out.view(num_rows, -1)
@@ -410,6 +429,8 @@ class SparseMqaAttnBackend(AttentionBackend):
             req_pool_i32 = metadata.req_pool_i32
             score_width = metadata.score_width
             mqa_schedules = metadata.mqa_schedules
+            chunk_block_tables = metadata.chunk_block_tables
+            chunk_row_to_batch = metadata.chunk_row_to_batch
         else:
             # Only the page column is gathered; top-k maps positions through the
             # pool's req_to_token rows in place.
@@ -420,19 +441,60 @@ class SparseMqaAttnBackend(AttentionBackend):
             req_pool_i32 = forward_batch.req_pool_indices.to(torch.int32)
             score_width = self.score_width
             mqa_schedules = None
+            chunk_block_tables = None
+            chunk_row_to_batch = None
+        if num_rows <= self.num_sms:
+            block_table = (
+                chunk_block_tables[0]
+                if chunk_block_tables is not None
+                else page_table[rows.requests]
+            )
+            row_to_batch = (
+                chunk_row_to_batch[0]
+                if chunk_row_to_batch is not None
+                else req_pool_i32[rows.requests]
+            )
+            schedule = mqa_schedules[0] if mqa_schedules is not None else None
+            scores = fp8_mqa_scores(
+                index_q,
+                index_weights,
+                index_keys,
+                block_table=block_table,
+                context_lens=rows.context_lens,
+                score_width=score_width,
+                num_sms=self.num_sms,
+                schedule=schedule,
+            )
+            return top_k_page_table_transform(
+                scores,
+                self.req_to_token,
+                rows.context_lens,
+                self.index_topk,
+                row_to_batch=row_to_batch,
+                dsa_graph_safe=True,
+            )
         slots = torch.empty(
             (num_rows, self.index_topk), dtype=torch.int32, device=index_q.device
         )
         for chunk_idx, start in enumerate(range(0, num_rows, self.num_sms)):
             end = min(num_rows, start + self.num_sms)
-            requests = rows.requests[start:end]
             context_lens = rows.context_lens[start:end]
             schedule = mqa_schedules[chunk_idx] if mqa_schedules is not None else None
+            block_table = (
+                chunk_block_tables[chunk_idx]
+                if chunk_block_tables is not None
+                else page_table[rows.requests[start:end]]
+            )
+            row_to_batch = (
+                chunk_row_to_batch[chunk_idx]
+                if chunk_row_to_batch is not None
+                else req_pool_i32[rows.requests[start:end]]
+            )
             scores = fp8_mqa_scores(
                 index_q[start:end],
                 index_weights[start:end],
                 index_keys,
-                block_table=page_table[requests],
+                block_table=block_table,
                 context_lens=context_lens,
                 score_width=score_width,
                 num_sms=self.num_sms,
@@ -443,7 +505,7 @@ class SparseMqaAttnBackend(AttentionBackend):
                 self.req_to_token,
                 context_lens,
                 self.index_topk,
-                row_to_batch=req_pool_i32[requests],
+                row_to_batch=row_to_batch,
                 dsa_graph_safe=True,
             )
         return slots
