@@ -2957,6 +2957,7 @@ class Envs:
     SGLANG_OPT_GDP_CPU_CU_SEQLENS = EnvBool(True)
     SGLANG_OPT_GDP_FUSED_PREFILL_PREP = EnvBool(True)
     SGLANG_OPT_GDP_FUSED_IN_PROJ_SPLIT = EnvBool(True)
+    SGLANG_OPT_SM90_SOFTMAX_JIT = EnvBool(True)
 
     # ===================================================================
     # Symmetric memory
