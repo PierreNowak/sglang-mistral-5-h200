@@ -260,13 +260,16 @@ class NemotronShortcutWideResidualConnection(nn.Module):
 
 
 def finalize_wide_residual(model: nn.Module) -> None:
-    """Refresh precomputed FP32 WideResidual coefficients in place after weight load."""
+    """Refresh precomputed WideResidual coefficients and packed indexer weights after weight load."""
+    from sglang.srt.models.mistral_large_5_indexer import MistralLarge5Indexer
+
     for module in model.modules():
         if isinstance(
             module,
             (
                 NemotronShortcutWideResidualRead,
                 NemotronShortcutWideResidualConnection,
+                MistralLarge5Indexer,
             ),
         ):
             module.finalize()

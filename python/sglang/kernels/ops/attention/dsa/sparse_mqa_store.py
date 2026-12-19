@@ -92,24 +92,116 @@ def store_fp8_index_k_triton(
 
 
 @triton.jit
+def _layernorm_row_kernel(
+    x_ptr,
+    w_ptr,
+    b_ptr,
+    out_ptr,
+    stride_x: tl.int64,
+    stride_o: tl.int64,
+    eps,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_D)
+    mask = offs < D
+    x_raw = tl.load(x_ptr + row * stride_x + offs, mask=mask, other=0.0)
+    x = x_raw.to(tl.float32)
+    mean = tl.sum(x, axis=0) / D
+    diff = tl.where(mask, x - mean, 0.0)
+    var = tl.sum(diff * diff, axis=0) / D
+    y = diff * tl.rsqrt(var + eps)
+    if HAS_WEIGHT:
+        w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        y = y * w
+    if HAS_BIAS:
+        b = tl.load(b_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        y = y + b
+    tl.store(out_ptr + row * stride_o + offs, y.to(x_raw.dtype), mask=mask)
+
+
+def layernorm_triton(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    eps: float,
+) -> torch.Tensor:
+    """High-warp FP32-accumulated LayerNorm for wide rows (e.g. H=5632) at small M."""
+    num_tokens, d = x.shape
+    out = torch.empty_like(x)
+    if num_tokens == 0:
+        return out
+    if x.stride(-1) != 1:
+        x = x.contiguous()
+    block_d = triton.next_power_of_2(d)
+    num_warps = 16 if block_d >= 4096 else 4
+    has_w = weight is not None
+    has_b = bias is not None
+    _layernorm_row_kernel[(num_tokens,)](
+        x,
+        weight if has_w else x,
+        bias if has_b else x,
+        out,
+        x.stride(0),
+        out.stride(0),
+        float(eps),
+        D=d,
+        BLOCK_D=block_d,
+        HAS_WEIGHT=has_w,
+        HAS_BIAS=has_b,
+        num_warps=num_warps,
+    )
+    return out
+
+
+@triton.jit
 def _quant_and_pad_index_q_kernel(
     q_ptr,
     w_ptr,
     out_q_ptr,
     out_w_ptr,
+    k_in_ptr,
+    k_w_ptr,
+    k_b_ptr,
+    k_out_ptr,
     stride_q_t: tl.int64,
     stride_q_h: tl.int64,
     stride_w_t: tl.int64,
     stride_oq_t: tl.int64,
     stride_oq_h: tl.int64,
     stride_ow_t: tl.int64,
+    stride_ki_t: tl.int64,
+    stride_ko_t: tl.int64,
     weights_scale,
+    k_eps,
     N_HEADS: tl.constexpr,
+    PADDED_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    FUSE_K_NORM: tl.constexpr,
+    K_HAS_WEIGHT: tl.constexpr,
+    K_HAS_BIAS: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1).to(tl.int64)
     offs = tl.arange(0, HEAD_DIM)
+
+    if FUSE_K_NORM and h == PADDED_HEADS:
+        k_raw = tl.load(k_in_ptr + t * stride_ki_t + offs)
+        k_f32 = k_raw.to(tl.float32)
+        mean = tl.sum(k_f32, axis=0) / HEAD_DIM
+        diff = k_f32 - mean
+        var = tl.sum(diff * diff, axis=0) / HEAD_DIM
+        y = diff * tl.rsqrt(var + k_eps)
+        if K_HAS_WEIGHT:
+            y = y * tl.load(k_w_ptr + offs).to(tl.float32)
+        if K_HAS_BIAS:
+            y = y + tl.load(k_b_ptr + offs).to(tl.float32)
+        tl.store(k_out_ptr + t * stride_ko_t + offs, y.to(k_raw.dtype))
+        return
+
     oq_base = out_q_ptr + t * stride_oq_t + h * stride_oq_h + offs
 
     if h < N_HEADS:
@@ -157,15 +249,95 @@ def quant_and_pad_index_q_triton(
         weights,
         out_q,
         out_w,
+        q,
+        q,
+        q,
+        q,
         q.stride(0),
         q.stride(1),
         weights.stride(0),
         out_q.stride(0),
         out_q.stride(1),
         out_w.stride(0),
+        0,
+        0,
         float(weights_scale),
+        1e-5,
         N_HEADS=n_heads,
+        PADDED_HEADS=padded_heads,
         HEAD_DIM=_INDEX_HEAD_DIM,
+        FUSE_K_NORM=False,
+        K_HAS_WEIGHT=False,
+        K_HAS_BIAS=False,
         num_warps=4,
     )
     return out_q, out_w
+
+
+def quant_and_pad_index_q_and_k_norm_triton(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    k_in: torch.Tensor,
+    *,
+    k_weight: torch.Tensor | None,
+    k_bias: torch.Tensor | None,
+    k_eps: float,
+    weights_scale: float,
+    padded_heads: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fuse ``quant_and_pad_index_q`` and ``k_norm`` LayerNorm(128) in one launch."""
+    num_tokens, n_heads, head_dim = q.shape
+    assert head_dim == _INDEX_HEAD_DIM
+    out_q = torch.empty(
+        (num_tokens, padded_heads, head_dim),
+        dtype=torch.float8_e4m3fn,
+        device=q.device,
+    )
+    out_w = torch.empty(
+        (num_tokens, padded_heads),
+        dtype=torch.float32,
+        device=q.device,
+    )
+    k_out = torch.empty(
+        (num_tokens, head_dim),
+        dtype=k_in.dtype,
+        device=k_in.device,
+    )
+    if num_tokens == 0:
+        return out_q, out_w, k_out
+    if q.stride(-1) != 1:
+        q = q.contiguous()
+    if weights.stride(-1) != 1:
+        weights = weights.contiguous()
+    if k_in.stride(-1) != 1:
+        k_in = k_in.contiguous()
+    has_kw = k_weight is not None
+    has_kb = k_bias is not None
+    _quant_and_pad_index_q_kernel[(num_tokens, padded_heads + 1)](
+        q,
+        weights,
+        out_q,
+        out_w,
+        k_in,
+        k_weight if has_kw else k_in,
+        k_bias if has_kb else k_in,
+        k_out,
+        q.stride(0),
+        q.stride(1),
+        weights.stride(0),
+        out_q.stride(0),
+        out_q.stride(1),
+        out_w.stride(0),
+        k_in.stride(0),
+        k_out.stride(0),
+        float(weights_scale),
+        float(k_eps),
+        N_HEADS=n_heads,
+        PADDED_HEADS=padded_heads,
+        HEAD_DIM=_INDEX_HEAD_DIM,
+        FUSE_K_NORM=True,
+        K_HAS_WEIGHT=has_kw,
+        K_HAS_BIAS=has_kb,
+        num_warps=4,
+    )
+    return out_q, out_w, k_out
