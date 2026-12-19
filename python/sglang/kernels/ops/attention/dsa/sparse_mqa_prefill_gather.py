@@ -114,14 +114,10 @@ def _gather_paged_index_k_fp8_kernel(
     in_page = slot_id % PAGE_SIZE
 
     cols = tl.arange(0, HEAD_DIM)
-    k_vals = tl.load(
-        buf_u8_ptr + page * stride_buf_page_u8 + in_page * HEAD_DIM + cols
-    )
+    k_vals = tl.load(buf_u8_ptr + page * stride_buf_page_u8 + in_page * HEAD_DIM + cols)
     tl.store(k_out_u8_ptr + tok * HEAD_DIM + cols, k_vals)
 
-    scale = tl.load(
-        buf_f32_ptr + page * stride_buf_page_f32 + SCALE_F32_OFF + in_page
-    )
+    scale = tl.load(buf_f32_ptr + page * stride_buf_page_f32 + SCALE_F32_OFF + in_page)
     tl.store(s_out_f32_ptr + tok, scale)
 
 

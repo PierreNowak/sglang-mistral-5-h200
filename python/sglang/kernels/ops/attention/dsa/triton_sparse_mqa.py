@@ -1102,7 +1102,9 @@ _UNION_GROUP_SIZE = 16
 _UNION_MAX_SEQ_KV = 114_688
 _UNION_DEDUP_MOD = None
 _UNION_WGMMA_MOD = None
-_UNION_SCRATCH_CACHE: dict[torch.device, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_UNION_SCRATCH_CACHE: dict[
+    torch.device, tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+] = {}
 
 
 def _jit_sm90_sparse_mqa_union_wgmma():
@@ -1376,8 +1378,8 @@ def triton_sparse_mqa_union_bf16_fwd(
         g_tok_start = (
             torch.arange(ng, dtype=torch.int32, device=q.device) * _UNION_GROUP_SIZE
         )
-        g_tok_cnt = (num_tokens - g_tok_start).clamp(max=_UNION_GROUP_SIZE).to(
-            torch.int32
+        g_tok_cnt = (
+            (num_tokens - g_tok_start).clamp(max=_UNION_GROUP_SIZE).to(torch.int32)
         )
         g_kv_start = torch.zeros((ng,), dtype=torch.int32, device=q.device)
         g_kv_len = torch.full((ng,), seq_kv, dtype=torch.int32, device=q.device)

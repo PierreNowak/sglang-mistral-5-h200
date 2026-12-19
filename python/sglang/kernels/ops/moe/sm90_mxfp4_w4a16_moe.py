@@ -54,6 +54,8 @@ def _prefill_min_m(max_chunk_m: int, intermediate_size: int = 0) -> int:
     if max_chunk_m >= 1024 and intermediate_size >= 6144:
         return 768
     return 1025 if max_chunk_m >= 1024 else _PREFILL_MIN_M
+
+
 _PREFILL_CHUNK_TOKENS = 8192
 _PREFILL_MAX_M = 8192
 

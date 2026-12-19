@@ -332,8 +332,18 @@ def _gdp_commit_replay_fold_kernel(
     )
     dt_b = tl.load(dt_bias_ptr + i_layer * stride_db_l + hid).to(tl.float32)
 
-    rk_base = replay_k_ptr + i_layer * stride_rk_l + inter_row * stride_rk_r + hid * stride_rk_h
-    rv_base = replay_v_ptr + i_layer * stride_rv_l + inter_row * stride_rv_r + hid * stride_rv_h
+    rk_base = (
+        replay_k_ptr
+        + i_layer * stride_rk_l
+        + inter_row * stride_rk_r
+        + hid * stride_rk_h
+    )
+    rv_base = (
+        replay_v_ptr
+        + i_layer * stride_rv_l
+        + inter_row * stride_rv_r
+        + hid * stride_rv_h
+    )
     ra_base = replay_a_ptr + i_layer * stride_ra_l + inter_row * stride_ra_r + hid
     rb_base = replay_b_ptr + i_layer * stride_rb_l + inter_row * stride_rb_r + hid
 
@@ -544,9 +554,7 @@ def commit_gdp_replay_fold_all_layers(
     batch = state_indices.shape[0]
     if batch == 0 or num_layers == 0:
         return
-    has_track = (
-        mamba_track_indices is not None and mamba_steps_to_track is not None
-    )
+    has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
     track_idx_t = mamba_track_indices if has_track else state_indices
     track_step_t = mamba_steps_to_track if has_track else last_correct_step_indices
 

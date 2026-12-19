@@ -870,10 +870,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     # When draft_forward already wrote directly into
                     # self._static_draft_probs_buf[:bs], zero copy is needed.
                     buf = self._static_draft_probs_buf
-                    if (
-                        buf is None
-                        or draft_probs.data_ptr() != buf.data_ptr()
-                    ):
+                    if buf is None or draft_probs.data_ptr() != buf.data_ptr():
                         bs_dp = draft_probs.shape[0]
                         if (
                             buf is None

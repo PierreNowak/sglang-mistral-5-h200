@@ -279,8 +279,12 @@ def causal_conv1d_update_gdp_split(
     num_cache_lines, _, state_len = conv_state.shape
     scatter_kv = replay_v_layer is not None and replay_k_layer is not None
     if scatter_kv:
-        v_out = replay_v_layer.view(replay_v_layer.shape[0], replay_v_layer.shape[1], value_dim)
-        k_out = replay_k_layer.view(replay_k_layer.shape[0], replay_k_layer.shape[1], key_dim)
+        v_out = replay_v_layer.view(
+            replay_v_layer.shape[0], replay_v_layer.shape[1], value_dim
+        )
+        k_out = replay_k_layer.view(
+            replay_k_layer.shape[0], replay_k_layer.shape[1], key_dim
+        )
     else:
         v_out = torch.empty(
             (batch, num_draft_tokens, value_dim), dtype=x.dtype, device=x.device
@@ -295,8 +299,12 @@ def causal_conv1d_update_gdp_split(
         num_tokens = batch * num_draft_tokens
         return (
             q_out.view(num_tokens, num_heads, head_k_dim),
-            k_out if scatter_kv else k_out.view(num_tokens, num_householder, num_heads, head_k_dim),
-            v_out if scatter_kv else v_out.view(num_tokens, num_householder, num_heads, head_v_dim),
+            k_out
+            if scatter_kv
+            else k_out.view(num_tokens, num_householder, num_heads, head_k_dim),
+            v_out
+            if scatter_kv
+            else v_out.view(num_tokens, num_householder, num_heads, head_v_dim),
         )
 
     stride_inter_seq, stride_inter_step, stride_inter_dim, stride_inter_win = (

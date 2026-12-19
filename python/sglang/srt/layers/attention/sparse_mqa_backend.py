@@ -86,7 +86,9 @@ class SparseMqaForwardMetadata(msgspec.Struct, frozen=True):
     ws_ks: torch.Tensor | None = None  # int32 [rows]
     ws_ke: torch.Tensor | None = None  # int32 [rows]
     ws_causal_slots: torch.Tensor | None = None  # int32 [rows, index_topk]
-    ws_union_plan: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int] | None = None
+    ws_union_plan: (
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int] | None
+    ) = None
     ws_union_fallback: tuple[tuple[int, int], ...] = ()
 
 
@@ -243,7 +245,9 @@ class SparseMqaAttnBackend(AttentionBackend):
         seq_lens_list = _eager_extend_seq_lens_cpu(forward_batch)
         self._eager_seq_lens_cpu = seq_lens_list
         self._eager_max_ctx = (
-            max(seq_lens_list) if seq_lens_list else _eager_extend_max_ctx(forward_batch)
+            max(seq_lens_list)
+            if seq_lens_list
+            else _eager_extend_max_ctx(forward_batch)
         )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
@@ -374,13 +378,12 @@ class SparseMqaAttnBackend(AttentionBackend):
         if max_ctx is not None:
             cropped = max(INDEX_PAGE, -(-max_ctx // INDEX_PAGE) * INDEX_PAGE)
             score_width = min(score_width, cropped)
+        from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
         from sglang.srt.distributed.parallel_state import get_attn_tp_group
         from sglang.srt.layers.attention.dsa.utils import (
             _use_torch_mqa_logits,
             resolve_paged_mqa_logits_metadata_fn,
         )
-
-        from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
 
         metadata_fn = resolve_paged_mqa_logits_metadata_fn()
         schedules = []
@@ -587,7 +590,9 @@ class SparseMqaAttnBackend(AttentionBackend):
                 self.token_to_kv_pool.get_kv_rows(layer.layer_id),
                 meta.ws_kv_slots,
             )
-            q = q.reshape(num_rows, layer.tp_q_head_num, SPARSE_MQA_HEAD_DIM).contiguous()
+            q = q.reshape(
+                num_rows, layer.tp_q_head_num, SPARSE_MQA_HEAD_DIM
+            ).contiguous()
             out = q.new_empty(num_rows, layer.tp_q_head_num, SPARSE_MQA_HEAD_DIM)
             topk_lens = (
                 meta.topk_lens
@@ -616,8 +621,10 @@ class SparseMqaAttnBackend(AttentionBackend):
                         topk_lens[fb_s:fb_e],
                         out[fb_s:fb_e],
                     )
-            elif meta.ws_union_plan is None and not meta.ws_union_fallback and can_use_sparse_mqa_union_prefill(
-                q, kv_bf16, ws_slots
+            elif (
+                meta.ws_union_plan is None
+                and not meta.ws_union_fallback
+                and can_use_sparse_mqa_union_prefill(q, kv_bf16, ws_slots)
             ):
                 triton_sparse_mqa_union_bf16_fwd(
                     q,
@@ -917,7 +924,9 @@ class SparseMqaAttnBackend(AttentionBackend):
             score_bt = (
                 chunk_pair_block_tables[0]
                 if mqa_group_n == 2 and chunk_pair_block_tables is not None
-                else (block_table[0::2].contiguous() if mqa_group_n == 2 else block_table)
+                else (
+                    block_table[0::2].contiguous() if mqa_group_n == 2 else block_table
+                )
             )
             row_to_batch = (
                 chunk_row_to_batch[0]
@@ -1000,7 +1009,9 @@ class SparseMqaAttnBackend(AttentionBackend):
             score_bt = (
                 chunk_pair_block_tables[chunk_idx]
                 if mqa_group_n == 2 and chunk_pair_block_tables is not None
-                else (block_table[0::2].contiguous() if mqa_group_n == 2 else block_table)
+                else (
+                    block_table[0::2].contiguous() if mqa_group_n == 2 else block_table
+                )
             )
             row_to_batch = (
                 chunk_row_to_batch[chunk_idx]

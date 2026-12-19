@@ -23,7 +23,10 @@ def _jit_sm90_conv_window_scatter():
         "sm90_conv_window_scatter",
         cuda_files=["mamba/sm90_conv_window_scatter.cuh"],
         cuda_wrappers=[
-            ("run_w3_s6", "sglang::sm90_conv_scatter::Sm90ConvWindowScatter::run_w3_s6"),
+            (
+                "run_w3_s6",
+                "sglang::sm90_conv_scatter::Sm90ConvWindowScatter::run_w3_s6",
+            ),
             (
                 "run_w3_transposed",
                 "sglang::sm90_conv_scatter::Sm90ConvWindowScatter::run_w3_transposed",
@@ -504,7 +507,11 @@ def fused_mamba_state_scatter_dual_with_mask(
 
     block_size = 4096
     chunks = 8 if elem_per_entry >= 32768 else 1
-    grid = (total_requests, num_layers, triton.cdiv(elem_per_entry, block_size * chunks))
+    grid = (
+        total_requests,
+        num_layers,
+        triton.cdiv(elem_per_entry, block_size * chunks),
+    )
     _fused_mamba_state_scatter_dual_kernel[grid](
         src,
         dst,
@@ -997,9 +1004,7 @@ def fused_conv_window_scatter_multi(
         and torch.cuda.get_device_capability(dst0.device)[0] >= 9
     ):
         is_w3_s6 = all(src.stride(4) == 1 and src.stride(3) == 6 for _, src in pairs)
-        is_w3_trans = (not is_w3_s6) and all(
-            src.stride(3) == 1 for _, src in pairs
-        )
+        is_w3_trans = (not is_w3_s6) and all(src.stride(3) == 1 for _, src in pairs)
         if is_w3_s6 or is_w3_trans:
             mode = 0 if is_w3_s6 else 1
             sm90_key = (mode, key)

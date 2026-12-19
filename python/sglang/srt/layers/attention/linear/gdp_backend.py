@@ -571,12 +571,26 @@ class GDPAttnBackend(MambaAttnBackendBase):
         act_dtype = model_runner.dtype
         n_hh = self.num_householder
         self._replay_k = torch.empty(
-            (num_layers, num_scratch_rows, max_draft_tokens, n_hh, num_heads, head_k_dim),
+            (
+                num_layers,
+                num_scratch_rows,
+                max_draft_tokens,
+                n_hh,
+                num_heads,
+                head_k_dim,
+            ),
             dtype=act_dtype,
             device=dev,
         )
         self._replay_v = torch.empty(
-            (num_layers, num_scratch_rows, max_draft_tokens, n_hh, num_heads, head_v_dim),
+            (
+                num_layers,
+                num_scratch_rows,
+                max_draft_tokens,
+                n_hh,
+                num_heads,
+                head_v_dim,
+            ),
             dtype=act_dtype,
             device=dev,
         )
@@ -1213,11 +1227,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
         if plan.split_cut is not None or (
             inputs_prepermuted and plan.split_perm_cut is not None
         ):
-            cut = (
-                plan.split_cut
-                if plan.split_cut is not None
-                else plan.split_perm_cut
-            )
+            cut = plan.split_cut if plan.split_cut is not None else plan.split_perm_cut
             first = self._prefill(
                 query[:cut],
                 key[:cut],

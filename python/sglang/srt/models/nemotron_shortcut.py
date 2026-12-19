@@ -27,7 +27,6 @@ from collections.abc import Iterable
 from typing import List, Optional
 
 import torch
-import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
@@ -483,9 +482,7 @@ class NemotronShortcutMLP(nn.Module):
         sp_rs_group=None,
         sp_total_rows: Optional[int] = None,
     ) -> torch.Tensor:
-        h = self.forward_hidden(
-            x, sp_ag_group=sp_ag_group, sp_total_rows=sp_total_rows
-        )
+        h = self.forward_hidden(x, sp_ag_group=sp_ag_group, sp_total_rows=sp_total_rows)
         if sp_rs_group is not None:
             if _can_symm_mem_sp_linear(
                 self.down_proj, sp_rs_group, h.shape[0], min_rows=5120, min_k=1536
@@ -673,9 +670,7 @@ class NemotronShortcutGDPMixer(nn.Module):
             if _can_symm_mem_sp_linear(
                 self.out_proj, sp_rs_group, core.shape[0], min_rows=5120, min_k=1536
             ):
-                return _symm_mem_sp_matmul_rs(
-                    self.out_proj, core, tp_group=sp_rs_group
-                )
+                return _symm_mem_sp_matmul_rs(self.out_proj, core, tp_group=sp_rs_group)
             from sglang.srt.layers.layernorm_sp import reduce_scatter_token_rows
 
             out, _ = self.out_proj(core, skip_all_reduce=True)
@@ -1578,11 +1573,8 @@ class NemotronShortcutMoE(nn.Module):
                     max_tokens=self._tiny_fc1_latent_max_tokens,
                 )
 
-            use_symm_shared_ag = (
-                sp_shared_input
-                and _can_symm_mem_sp_linear(
-                    self.shared_experts.up_proj, sp_tp_group, sp_total_rows
-                )
+            use_symm_shared_ag = sp_shared_input and _can_symm_mem_sp_linear(
+                self.shared_experts.up_proj, sp_tp_group, sp_total_rows
             )
             if use_symm_shared_ag:
                 # Run persistent moe_prefill_kernel uncontended on the main stream;
@@ -2118,12 +2110,9 @@ class NemotronShortcutTextModel(nn.Module):
             self._use_fused_wide_residual
             and envs.SGLANG_OPT_NEMOTRON_SHORTCUT_SP_PREFILL.get()
         )
-        self._use_cross_layer_wr = (
-            self._use_fused_wide_residual
-            and (
-                envs.SGLANG_OPT_NEMOTRON_SHORTCUT_CROSS_LAYER_WR.get()
-                or self._use_sp_prefill
-            )
+        self._use_cross_layer_wr = self._use_fused_wide_residual and (
+            envs.SGLANG_OPT_NEMOTRON_SHORTCUT_CROSS_LAYER_WR.get()
+            or self._use_sp_prefill
         )
         parallel = get_parallel()
         self._supports_sp_wide_residual = (

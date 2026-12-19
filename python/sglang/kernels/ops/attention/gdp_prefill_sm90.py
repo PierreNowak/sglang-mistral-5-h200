@@ -23,6 +23,7 @@ to chunk-level state updates with BV=16 SM90 tiling (~607 us per 8K chunk,
 from __future__ import annotations
 
 import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -65,9 +66,9 @@ def _gdp_fused_g_cumsum_varlen_kernel(
     m = o < T_seq
     exp_pos = bos + o
     is_slot0 = (exp_pos % 3) == 0
-    a = tl.load(
-        alpha_ptr + (exp_pos // 3) * H + i_h, mask=m & is_slot0, other=1.0
-    ).to(tl.float32)
+    a = tl.load(alpha_ptr + (exp_pos // 3) * H + i_h, mask=m & is_slot0, other=1.0).to(
+        tl.float32
+    )
     a = tl.minimum(tl.maximum(a, 1e-38), 1.0)
     la = tl.where(m & is_slot0, tl.log(a), 0.0)
     g = tl.cumsum(la, axis=0)
@@ -151,9 +152,9 @@ def _sm90_chunk_h_bv16_kernel(
         last_idx = tl.minimum((i_t + 1) * BT, T_seq) - 1
         b_g_last = tl.load(g + (bos64 + last_idx) * H + i_h)
         b_g = tl.load(g + (bos64 + o_t) * H + i_h, mask=m_t, other=0.0)
-        b_v_scaled = (
-            b_v * tl.where(m_t, tl.exp(b_g_last - b_g), 0.0)[:, None]
-        ).to(tl.bfloat16)
+        b_v_scaled = (b_v * tl.where(m_t, tl.exp(b_g_last - b_g), 0.0)[:, None]).to(
+            tl.bfloat16
+        )
         b_h = b_h * tl.exp(b_g_last)
         b_k = tl.load(
             k + o_t[:, None] * stride_k + o_k[None, :], mask=m_t[:, None], other=0.0
@@ -207,9 +208,7 @@ def _gdp_n3_chunk_o_varlen_kernel(
         mask=m_q[:, None],
         other=0.0,
     )
-    b_h = tl.load(
-        h_ptr + (i_t * H + i_h) * (V * K) + o_v[:, None] * K + o_k[None, :]
-    )
+    b_h = tl.load(h_ptr + (i_t * H + i_h) * (V * K) + o_v[:, None] * K + o_k[None, :])
     b_k = tl.load(
         k_ptr + (exp_c[:, None] * H + i_h) * K + o_k[None, :],
         mask=m_c[:, None],
@@ -328,9 +327,7 @@ def gdp_prefill_sm90_fla(
     )
     cu_exp = packed[: num_seqs + 1].contiguous()
     chunk_offsets = packed[num_seqs + 1 : 2 * (num_seqs + 1)].contiguous()
-    chunk_indices = (
-        packed[2 * (num_seqs + 1) :].view(NT, 2).contiguous()
-    )
+    chunk_indices = packed[2 * (num_seqs + 1) :].view(NT, 2).contiguous()
 
     Te = num_tokens * 3
     q_c = query.contiguous()
@@ -349,9 +346,7 @@ def gdp_prefill_sm90_fla(
         and w.data_ptr() % 16 == 0
         and u.data_ptr() % 16 == 0
     ):
-        _jit_sm90_gdp_intra().run(
-            k_c, v_c, a_c, b_c, g_cs, w, u, cu_exp, chunk_indices
-        )
+        _jit_sm90_gdp_intra().run(k_c, v_c, a_c, b_c, g_cs, w, u, cu_exp, chunk_indices)
     else:
         _gdp_fused_g_cumsum_varlen_kernel[(NT, num_heads)](
             a_c, g_cs, cu_exp, chunk_indices, H=num_heads, BT=BT, num_warps=2

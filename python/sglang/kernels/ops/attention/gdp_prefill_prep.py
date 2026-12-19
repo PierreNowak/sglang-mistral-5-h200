@@ -79,7 +79,9 @@ def can_use_gdp_conv_prefill_sm90(
     if activation not in ("silu", "swish", True):
         return False
     v_total = num_householder * num_heads * head_v_dim
-    conv_dim = v_total + num_householder * num_heads * head_k_dim + num_heads * head_k_dim
+    conv_dim = (
+        v_total + num_householder * num_heads * head_k_dim + num_heads * head_k_dim
+    )
     if (v_total & 3) != 0 or x.shape[1] != conv_dim:
         return False
     if (
