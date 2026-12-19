@@ -156,7 +156,7 @@ class TestGdpPrefillAndInProjOps(CustomTestCase):
         device = torch.device("cuda")
         n, h, dk, dv = 3, 8, 128, 128
         conv_dim = n * h * (dv + dk) + h * dk
-        for num_tokens in (0, 1, 17, 128):
+        for num_tokens in (0, 1, 17, 67, 128, 129):
             mixed = torch.randn(
                 (num_tokens, conv_dim), dtype=torch.bfloat16, device=device
             )
@@ -204,7 +204,7 @@ class TestGdpPrefillAndInProjOps(CustomTestCase):
         a_log = torch.randn(a_dim, dtype=torch.float32, device=device)
         dt_bias = torch.randn(a_dim, dtype=torch.float32, device=device)
         g_clamp = 20.0
-        for num_tokens in (0, 1, 4, 64):
+        for num_tokens in (0, 1, 4, 64, 67, 129):
             proj = torch.randn((num_tokens, total), dtype=torch.bfloat16, device=device)
             if num_tokens > 0:
                 proj[0, z_dim + vkq_dim + b_dim] = float("nan")

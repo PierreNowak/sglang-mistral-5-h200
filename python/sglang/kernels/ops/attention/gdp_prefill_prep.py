@@ -35,46 +35,56 @@ def _gdp_unpack_and_l2norm_kernel(
     q_out_ptr,
     k_out_ptr,
     v_out_ptr,
+    num_tokens: tl.int64,
     stride_m: tl.int64,
     NUM_HOUSEHOLDER: tl.constexpr,
     NUM_HEADS: tl.constexpr,
     HEAD_K: tl.constexpr,
     HEAD_V: tl.constexpr,
     EPS: tl.constexpr,
+    BLOCK_T: tl.constexpr,
 ):
-    t = tl.program_id(0).to(tl.int64)
+    pid_t = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1).to(tl.int64)
+
+    rows = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+    row_mask = rows < num_tokens
+    row_mask_2d = row_mask[:, None]
 
     v_total = NUM_HOUSEHOLDER * NUM_HEADS * HEAD_V
     k_total = NUM_HOUSEHOLDER * NUM_HEADS * HEAD_K
-    m_base = mixed_ptr + t * stride_m
+    m_base = mixed_ptr + rows[:, None] * stride_m
 
-    offs_v = tl.arange(0, HEAD_V)
+    offs_v = tl.arange(0, HEAD_V)[None, :]
     for slot in tl.static_range(NUM_HOUSEHOLDER):
         src_v = m_base + (slot * NUM_HEADS + h) * HEAD_V + offs_v
         dst_v = (
-            v_out_ptr + ((t * NUM_HOUSEHOLDER + slot) * NUM_HEADS + h) * HEAD_V + offs_v
+            v_out_ptr
+            + ((rows[:, None] * NUM_HOUSEHOLDER + slot) * NUM_HEADS + h) * HEAD_V
+            + offs_v
         )
-        v_val = tl.load(src_v)
-        tl.store(dst_v, v_val)
+        v_val = tl.load(src_v, mask=row_mask_2d, other=0.0)
+        tl.store(dst_v, v_val, mask=row_mask_2d)
 
-    offs_k = tl.arange(0, HEAD_K)
+    offs_k = tl.arange(0, HEAD_K)[None, :]
     for slot in tl.static_range(NUM_HOUSEHOLDER):
         src_k = m_base + v_total + (slot * NUM_HEADS + h) * HEAD_K + offs_k
         dst_k = (
-            k_out_ptr + ((t * NUM_HOUSEHOLDER + slot) * NUM_HEADS + h) * HEAD_K + offs_k
+            k_out_ptr
+            + ((rows[:, None] * NUM_HOUSEHOLDER + slot) * NUM_HEADS + h) * HEAD_K
+            + offs_k
         )
-        k_raw = tl.load(src_k)
+        k_raw = tl.load(src_k, mask=row_mask_2d, other=0.0)
         k_f32 = k_raw.to(tl.float32)
-        k_inv = tl.rsqrt(tl.sum(k_f32 * k_f32, axis=0) + EPS)
-        tl.store(dst_k, (k_f32 * k_inv).to(k_raw.dtype))
+        k_inv = tl.rsqrt(tl.sum(k_f32 * k_f32, axis=1)[:, None] + EPS)
+        tl.store(dst_k, (k_f32 * k_inv).to(k_raw.dtype), mask=row_mask_2d)
 
     src_q = m_base + v_total + k_total + h * HEAD_K + offs_k
-    dst_q = q_out_ptr + (t * NUM_HEADS + h) * HEAD_K + offs_k
-    q_raw = tl.load(src_q)
+    dst_q = q_out_ptr + (rows[:, None] * NUM_HEADS + h) * HEAD_K + offs_k
+    q_raw = tl.load(src_q, mask=row_mask_2d, other=0.0)
     q_f32 = q_raw.to(tl.float32)
-    q_inv = tl.rsqrt(tl.sum(q_f32 * q_f32, axis=0) + EPS)
-    tl.store(dst_q, (q_f32 * q_inv).to(q_raw.dtype))
+    q_inv = tl.rsqrt(tl.sum(q_f32 * q_f32, axis=1)[:, None] + EPS)
+    tl.store(dst_q, (q_f32 * q_inv).to(q_raw.dtype), mask=row_mask_2d)
 
 
 def gdp_unpack_and_l2norm_triton(
@@ -104,18 +114,23 @@ def gdp_unpack_and_l2norm_triton(
         return q_out, k_out, v_out
     if mixed.stride(-1) != 1:
         mixed = mixed.contiguous()
-    _gdp_unpack_and_l2norm_kernel[(num_tokens, num_heads)](
+    block_t = 16 if num_tokens >= 64 else 1
+    num_warps = 8 if block_t >= 16 else 4
+    grid = (triton.cdiv(num_tokens, block_t), num_heads)
+    _gdp_unpack_and_l2norm_kernel[grid](
         mixed,
         q_out,
         k_out,
         v_out,
+        num_tokens,
         mixed.stride(0),
         NUM_HOUSEHOLDER=num_householder,
         NUM_HEADS=num_heads,
         HEAD_K=head_k_dim,
         HEAD_V=head_v_dim,
         EPS=_L2NORM_EPS,
-        num_warps=4,
+        BLOCK_T=block_t,
+        num_warps=num_warps,
     )
     return q_out, k_out, v_out
 
