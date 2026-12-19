@@ -55,6 +55,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.nemotron_shortcut import (
     NemotronShortcutModel,
     _check_parallel_layout,
+    finalize_wide_residual,
     gdp_head_sharded_params,
     load_nemotron_shortcut_weight,
     nemotron_shortcut_expert_params_mapping,
@@ -406,6 +407,9 @@ class MistralLarge5ForConditionalGeneration(nn.Module):
             },
         )
 
+    def post_load_weights(self) -> None:
+        finalize_wide_residual(self)
+
 
 def _load_mistral_large_5_weights(
     model: nn.Module,
@@ -438,6 +442,7 @@ def _load_mistral_large_5_weights(
             )
     mapper.finish()
     warn_unloaded_params(params_dict, loaded)
+    finalize_wide_residual(model)
 
 
 # ---------------------------------------------------------------------------
@@ -534,6 +539,9 @@ class MistralLarge5MTP(nn.Module):
             ),
             vision_params={},
         )
+
+    def post_load_weights(self) -> None:
+        finalize_wide_residual(self)
 
 
 EntryClass = [MistralLarge5ForConditionalGeneration, MistralLarge5MTP]
