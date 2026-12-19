@@ -78,6 +78,7 @@ class SparseMqaForwardMetadata(msgspec.Struct, frozen=True):
     mqa_schedules: tuple[torch.Tensor, ...] | None = None
     chunk_block_tables: tuple[torch.Tensor, ...] | None = None
     chunk_row_to_batch: tuple[torch.Tensor, ...] | None = None
+    topk_v2_plans: tuple[torch.Tensor, ...] | None = None
     ws_kv_slots: torch.Tensor | None = None  # int32 [total_kv]
     ws_ks: torch.Tensor | None = None  # int32 [rows]
     ws_ke: torch.Tensor | None = None  # int32 [rows]
@@ -374,23 +375,34 @@ class SparseMqaAttnBackend(AttentionBackend):
             resolve_paged_mqa_logits_metadata_fn,
         )
 
+        from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
+
         metadata_fn = resolve_paged_mqa_logits_metadata_fn()
         schedules = []
         chunk_block_tables = []
         chunk_row_to_batch = []
+        topk_v2_plans = []
+        use_v2_paged = (
+            self.token_to_kv_pool.page_size == INDEX_PAGE
+            and 0 < self.index_topk <= 2048
+            and score_width % 4 == 0
+        )
         requests_i64 = rows.requests.to(torch.int64)
         for start in range(0, num_rows, self.num_sms):
             end = min(num_rows, start + self.num_sms)
             chunk_req = requests_i64[start:end]
+            chunk_lens = rows.context_lens[start:end]
             schedules.append(
                 metadata_fn(
-                    rows.context_lens[start:end].view(-1, 1),
+                    chunk_lens.view(-1, 1),
                     INDEX_PAGE,
                     self.num_sms,
                 )
             )
             chunk_block_tables.append(page_table.index_select(0, chunk_req))
             chunk_row_to_batch.append(req_pool_i32.index_select(0, chunk_req))
+            if use_v2_paged:
+                topk_v2_plans.append(plan_topk_v2(chunk_lens.clamp(min=0)))
         self.forward_metadata = SparseMqaForwardMetadata(
             rows=rows,
             req_pool_i32=req_pool_i32,
@@ -400,6 +412,7 @@ class SparseMqaAttnBackend(AttentionBackend):
             mqa_schedules=tuple(schedules),
             chunk_block_tables=tuple(chunk_block_tables),
             chunk_row_to_batch=tuple(chunk_row_to_batch),
+            topk_v2_plans=tuple(topk_v2_plans) if use_v2_paged else None,
         )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
@@ -650,23 +663,44 @@ class SparseMqaAttnBackend(AttentionBackend):
                 return torch.empty(
                     (0, self.index_topk), dtype=torch.int32, device=q_slice.device
                 )
+            from sglang.kernels.ops.attention.dsv4.topk import topk_transform_ragged_v2
+
+            det_mode = batch_invariant_or_deterministic()
             # Keep each logits tensor <= 512 MB (128M fp32 elements).
             q_chunk = max(128, min(n_r, 128_000_000 // max(total_kv, 1)))
             if n_r <= q_chunk:
+                ks_c = ks_slice.contiguous()
+                lens_c = lens_slice.contiguous()
                 logits = deep_gemm.fp8_mqa_logits(
                     q_slice.contiguous(),
                     (k_fp8, k_scale),
                     w_slice.contiguous(),
-                    ks_slice.contiguous(),
+                    ks_c,
                     ke_slice.contiguous(),
                     clean_logits=False,
                 )
+                if (
+                    self.index_topk <= 2048
+                    and logits.dtype == torch.float32
+                    and logits.stride(1) == 1
+                    and logits.stride(0) % 4 == 0
+                ):
+                    out_v2 = logits.new_empty((n_r, self.index_topk), dtype=torch.int32)
+                    topk_transform_ragged_v2(
+                        logits,
+                        lens_c.clamp(min=0),
+                        out_offsets=ks_c,
+                        out_indices=out_v2,
+                        row_starts=ks_c,
+                        deterministic=det_mode,
+                    )
+                    return out_v2
                 return fast_topk_transform_ragged_fused(
                     score=logits,
-                    lengths=lens_slice.contiguous(),
-                    topk_indices_offset=ks_slice.contiguous(),
+                    lengths=lens_c,
+                    topk_indices_offset=ks_c,
                     topk=self.index_topk,
-                    row_starts=ks_slice.contiguous(),
+                    row_starts=ks_c,
                 )
             out_slots = torch.empty(
                 (n_r, self.index_topk), dtype=torch.int32, device=q_slice.device
@@ -675,6 +709,7 @@ class SparseMqaAttnBackend(AttentionBackend):
                 end = min(n_r, start + q_chunk)
                 ks_c = ks_slice[start:end].contiguous()
                 ke_c = ke_slice[start:end].contiguous()
+                lens_c = lens_slice[start:end].contiguous()
                 logits = deep_gemm.fp8_mqa_logits(
                     q_slice[start:end].contiguous(),
                     (k_fp8, k_scale),
@@ -683,13 +718,28 @@ class SparseMqaAttnBackend(AttentionBackend):
                     ke_c,
                     clean_logits=False,
                 )
-                out_slots[start:end] = fast_topk_transform_ragged_fused(
-                    score=logits,
-                    lengths=lens_slice[start:end].contiguous(),
-                    topk_indices_offset=ks_c,
-                    topk=self.index_topk,
-                    row_starts=ks_c,
-                )
+                if (
+                    self.index_topk <= 2048
+                    and logits.dtype == torch.float32
+                    and logits.stride(1) == 1
+                    and logits.stride(0) % 4 == 0
+                ):
+                    topk_transform_ragged_v2(
+                        logits,
+                        lens_c.clamp(min=0),
+                        out_offsets=ks_c,
+                        out_indices=out_slots[start:end],
+                        row_starts=ks_c,
+                        deterministic=det_mode,
+                    )
+                else:
+                    out_slots[start:end] = fast_topk_transform_ragged_fused(
+                        score=logits,
+                        lengths=lens_c,
+                        topk_indices_offset=ks_c,
+                        topk=self.index_topk,
+                        row_starts=ks_c,
+                    )
                 del logits
             return out_slots
 
@@ -765,6 +815,7 @@ class SparseMqaAttnBackend(AttentionBackend):
             mqa_schedules = metadata.mqa_schedules
             chunk_block_tables = metadata.chunk_block_tables
             chunk_row_to_batch = metadata.chunk_row_to_batch
+            topk_v2_plans = metadata.topk_v2_plans
         else:
             # Only the page column is gathered; top-k maps positions through the
             # pool's req_to_token rows in place.
@@ -777,6 +828,7 @@ class SparseMqaAttnBackend(AttentionBackend):
             mqa_schedules = None
             chunk_block_tables = None
             chunk_row_to_batch = None
+            topk_v2_plans = None
         if num_rows <= self.num_sms:
             block_table = (
                 chunk_block_tables[0]
@@ -799,6 +851,36 @@ class SparseMqaAttnBackend(AttentionBackend):
                 num_sms=self.num_sms,
                 schedule=schedule,
             )
+            if (
+                self._use_fast_topk
+                and self.token_to_kv_pool.page_size == INDEX_PAGE
+                and 0 < self.index_topk <= 2048
+                and scores.dtype == torch.float32
+                and scores.stride(1) == 1
+                and scores.stride(0) % 4 == 0
+            ):
+                from sglang.kernels.ops.attention.dsv4.topk import (
+                    plan_topk_v2,
+                    topk_transform_paged_v2,
+                )
+
+                lens_nn = rows.context_lens.clamp(min=0)
+                plan = (
+                    topk_v2_plans[0]
+                    if topk_v2_plans is not None
+                    else plan_topk_v2(lens_nn)
+                )
+                out = scores.new_empty((num_rows, self.index_topk), dtype=torch.int32)
+                topk_transform_paged_v2(
+                    scores,
+                    lens_nn,
+                    block_table,
+                    out,
+                    INDEX_PAGE,
+                    plan,
+                    deterministic=batch_invariant_or_deterministic(),
+                )
+                return out
             return top_k_page_table_transform(
                 scores,
                 self.req_to_token,

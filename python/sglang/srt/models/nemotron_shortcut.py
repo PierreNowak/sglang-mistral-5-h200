@@ -1175,12 +1175,14 @@ class NemotronShortcutMoE(nn.Module):
         )
 
     def finalize(self) -> None:
-        """Pre-pack concatenated [shared.down_proj, fc2_latent_proj]^T before KV-cache sizing
-        so SymmMem fused_matmul_reduce_scatter allocates 0 bytes post-init."""
-        self._w_down_fc2_cat_t = None
+        """Pre-pack replicated fc2_latent_proj^T before KV-cache sizing so SP
+        prefill uses Latent ReduceScatter + local fc2_norm + replicated fc2
+        with 0 bytes allocated post-init (and saves ~294 MB/GPU vs concat)."""
+        self._w_fc2_full_t = None
         if (
             self._use_row_parallel_fc2
             and self._can_strided_fc2
+            and not self._use_latent_dp_moe
             and hasattr(self, "shared_experts")
             and hasattr(self.shared_experts, "down_proj")
             and hasattr(self.shared_experts.down_proj, "weight")
@@ -1192,16 +1194,9 @@ class NemotronShortcutMoE(nn.Module):
             and get_parallel().tp_size > 1
             and not batch_invariant_or_deterministic()
         ):
-            self._w_down_fc2_cat_t = (
-                torch.cat(
-                    (
-                        self.shared_experts.down_proj.weight,
-                        self.fc2_latent_proj.weight,
-                    ),
-                    dim=1,
-                )
-                .t()
-                .contiguous()
+            w_t = self.fc2_latent_proj.weight.t().contiguous()
+            self._w_fc2_full_t = (
+                get_parallel().tp_group.all_gather(w_t, dim=0).contiguous()
             )
 
     def _run_router(self, routed_input: torch.Tensor) -> torch.Tensor:
@@ -1468,56 +1463,103 @@ class NemotronShortcutMoE(nn.Module):
                 else -1
             )
             if can_sp_routed:
+                from sglang.kernels.ops.moe.nemotron_shortcut_routing import (
+                    unpack_sp_routed_triton,
+                )
                 from sglang.srt.layers.layernorm_sp import all_gather_token_rows
 
-                # Compute global routing + latent on local SP shard (1/TP rows),
-                # then gather [latent | topk_weights | topk_ids] in one collective
-                # instead of gathering full hidden_size before redundant GEMMs.
-                local_weights, local_ids = nemotron_shortcut_sigmoid_topk_triton(
-                    gating_output=router_logits,
-                    topk=self.top_k,
-                    renormalize=self._renormalize,
-                    bias=self.gate.e_score_correction_bias,
-                    bias_space=self._bias_space,
-                    routed_scaling_factor=self.routed_scaling_factor,
-                    ep_start=0,
-                    ep_end=-1,
-                    num_token_non_padded=None,
-                )
-                latent_local = _replicated_bf16_linear(
-                    self.fc1_latent_proj,
-                    routed_input,
-                    max_tokens=self._tiny_fc1_latent_max_tokens,
-                )
+                # Compute global routing + latent directly into packed_local
+                # (zero CatArrayBatchedCopy), gather in one collective, then
+                # unpack + EP-mask in a single fused Triton kernel.
+                lat_dim = self.moe_latent_size
                 k2 = 2 * self.top_k
-                packed_local = torch.cat(
-                    (
-                        latent_local,
-                        local_weights.contiguous().view(torch.bfloat16),
-                        local_ids.contiguous().view(torch.bfloat16),
-                    ),
-                    dim=-1,
+                use_zerocopy_pack = (
+                    self.top_k <= 16
+                    and routed_input.shape[0] > self._tiny_fc1_latent_max_tokens
+                    and isinstance(
+                        self.fc1_latent_proj.quant_method, UnquantizedLinearMethod
+                    )
+                    and self.fc1_latent_proj.bias is None
+                    and self.fc1_latent_proj.weight.dtype == torch.bfloat16
                 )
+                if use_zerocopy_pack:
+                    packed_local = routed_input.new_empty(
+                        (routed_input.shape[0], lat_dim + 2 * k2)
+                    )
+                    torch.mm(
+                        routed_input,
+                        self.fc1_latent_proj.weight.t(),
+                        out=packed_local[:, :lat_dim],
+                    )
+                    nemotron_shortcut_sigmoid_topk_triton(
+                        gating_output=router_logits,
+                        topk=self.top_k,
+                        renormalize=self._renormalize,
+                        bias=self.gate.e_score_correction_bias,
+                        bias_space=self._bias_space,
+                        routed_scaling_factor=self.routed_scaling_factor,
+                        ep_start=0,
+                        ep_end=-1,
+                        num_token_non_padded=None,
+                        weights_out=packed_local[:, lat_dim : lat_dim + k2].view(
+                            torch.float32
+                        ),
+                        ids_out=packed_local[:, lat_dim + k2 :].view(torch.int32),
+                    )
+                else:
+                    local_weights, local_ids = nemotron_shortcut_sigmoid_topk_triton(
+                        gating_output=router_logits,
+                        topk=self.top_k,
+                        renormalize=self._renormalize,
+                        bias=self.gate.e_score_correction_bias,
+                        bias_space=self._bias_space,
+                        routed_scaling_factor=self.routed_scaling_factor,
+                        ep_start=0,
+                        ep_end=-1,
+                        num_token_non_padded=None,
+                    )
+                    latent_local = _replicated_bf16_linear(
+                        self.fc1_latent_proj,
+                        routed_input,
+                        max_tokens=self._tiny_fc1_latent_max_tokens,
+                    )
+                    packed_local = torch.cat(
+                        (
+                            latent_local,
+                            local_weights.contiguous().view(torch.bfloat16),
+                            local_ids.contiguous().view(torch.bfloat16),
+                        ),
+                        dim=-1,
+                    )
                 packed_full = all_gather_token_rows(
                     packed_local, total_rows=sp_total_rows, group=sp_tp_group
                 )
-                lat_dim = self.moe_latent_size
-                latent = packed_full[:, :lat_dim].contiguous()
-                topk_weights = (
-                    packed_full[:, lat_dim : lat_dim + k2]
-                    .contiguous()
-                    .view(torch.float32)
-                )
-                topk_ids = (
-                    packed_full[:, lat_dim + k2 :].contiguous().view(torch.int32)
-                )
-                if self._ep_size > 1:
-                    local_id = topk_ids - ep_start
-                    topk_ids = torch.where(
-                        (local_id >= 0) & (local_id < self._num_local_routed),
-                        local_id,
-                        -1,
+                if self.top_k <= 16 and packed_full.stride(1) == 1:
+                    latent, topk_weights, topk_ids = unpack_sp_routed_triton(
+                        packed_full,
+                        lat_dim=lat_dim,
+                        topk=self.top_k,
+                        ep_start=ep_start,
+                        ep_num_local=self._num_local_routed,
+                        map_ep_local=(self._ep_size > 1),
                     )
+                else:
+                    latent = packed_full[:, :lat_dim].contiguous()
+                    topk_weights = (
+                        packed_full[:, lat_dim : lat_dim + k2]
+                        .contiguous()
+                        .view(torch.float32)
+                    )
+                    topk_ids = (
+                        packed_full[:, lat_dim + k2 :].contiguous().view(torch.int32)
+                    )
+                    if self._ep_size > 1:
+                        local_id = topk_ids - ep_start
+                        topk_ids = torch.where(
+                            (local_id >= 0) & (local_id < self._num_local_routed),
+                            local_id,
+                            -1,
+                        )
             else:
                 topk_weights, topk_ids = nemotron_shortcut_sigmoid_topk_triton(
                     gating_output=router_logits,
@@ -1641,52 +1683,62 @@ class NemotronShortcutMoE(nn.Module):
                     cluster_size=self._latent_ar_cluster_size,
                 )
             elif use_symm_shared_ag:
-                # Avoid alt_stream contention during AllReduce; let shared_experts
-                # use copy-engine fused_all_gather_matmul cleanly on the main stream.
-                routed = tensor_model_parallel_all_reduce(routed)
-                normed = self.fc2_norm(routed)
+                # SP prefill: ReduceScatter routed latent [M, 1536] -> [M/TP, 1536]
+                # (-54us vs AllReduce), run 4x smaller fc2_norm locally, run
+                # shared_experts.down_proj via SymmMem fused_matmul_reduce_scatter
+                # with zero x_cat copy, and add replicated fc2_latent_proj in-place.
+                w_fc2_full_t = getattr(self, "_w_fc2_full_t", None)
                 if (
                     sp_rs_group is not None
-                    and self._use_row_parallel_fc2
-                    and self._can_strided_fc2
-                    and normed.is_cuda
-                    and normed.dtype == torch.bfloat16
-                    and _can_symm_mem_sp_linear(
+                    and w_fc2_full_t is not None
+                    and routed.is_cuda
+                    and routed.dtype == torch.bfloat16
+                    and routed.shape[0] > 0
+                    and routed.shape[0] % sp_rs_group.world_size == 0
+                ):
+                    from sglang.srt.layers.layernorm_sp import reduce_scatter_token_rows
+
+                    routed_local = reduce_scatter_token_rows(routed, group=sp_rs_group)
+                    normed_local = self.fc2_norm(routed_local)
+                    if _can_symm_mem_sp_linear(
                         self.shared_experts.down_proj,
                         sp_rs_group,
                         sp_total_rows,
                         min_rows=5120,
                         min_k=1536,
-                    )
-                    and _can_symm_mem_sp_linear(
-                        self.fc2_latent_proj,
-                        sp_rs_group,
-                        sp_total_rows,
-                        min_rows=5120,
-                        min_k=0,
-                    )
-                ):
-                    sh_h = self.shared_experts.forward_hidden(
-                        shared_input,
-                        sp_ag_group=sp_tp_group,
-                        sp_total_rows=sp_total_rows,
-                    )
-                    k_local = self.fc2_latent_proj.input_size_per_partition
-                    start = self._fc2_tp_rank * k_local
-                    x_cat = torch.cat((sh_h, normed[:, start : start + k_local]), dim=-1)
-                    tp_size = sp_rs_group.world_size
-                    padded = ((x_cat.shape[0] + tp_size - 1) // tp_size) * tp_size
-                    if padded != x_cat.shape[0]:
-                        x_cat = F.pad(x_cat, (0, 0, 0, padded - x_cat.shape[0]))
-                    w_cat_t = getattr(self, "_w_down_fc2_cat_t", None)
-                    if w_cat_t is not None:
-                        return torch.ops.symm_mem.fused_matmul_reduce_scatter(
-                            x_cat.contiguous(),
-                            w_cat_t,
+                    ):
+                        sh_h = self.shared_experts.forward_hidden(
+                            shared_input,
+                            sp_ag_group=sp_tp_group,
+                            sp_total_rows=sp_total_rows,
+                        )
+                        shared_out = torch.ops.symm_mem.fused_matmul_reduce_scatter(
+                            sh_h.contiguous(),
+                            self.shared_experts.down_proj.weight.t(),
                             "sum",
                             scatter_dim=0,
                             group_name=sp_rs_group.device_group.group_name,
                         )
+                    else:
+                        shared_partial = self.shared_experts(
+                            shared_input,
+                            skip_all_reduce=True,
+                            sp_ag_group=sp_tp_group,
+                            sp_total_rows=sp_total_rows,
+                        )
+                        shared_out = reduce_scatter_token_rows(
+                            shared_partial, group=sp_rs_group
+                        )
+                    return torch.addmm(
+                        shared_out,
+                        normed_local,
+                        w_fc2_full_t,
+                        beta=1.0,
+                        alpha=1.0,
+                        out=shared_out,
+                    )
+                routed = tensor_model_parallel_all_reduce(routed)
+                normed = self.fc2_norm(routed)
                 shared_partial = self.shared_experts(
                     shared_input,
                     skip_all_reduce=True,

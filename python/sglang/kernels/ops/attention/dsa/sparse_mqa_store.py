@@ -180,41 +180,58 @@ def _quant_and_pad_index_q_kernel(
     N_HEADS: tl.constexpr,
     PADDED_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    BH: tl.constexpr,
     FUSE_K_NORM: tl.constexpr,
     K_HAS_WEIGHT: tl.constexpr,
     K_HAS_BIAS: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
-    h = tl.program_id(1).to(tl.int64)
-    offs = tl.arange(0, HEAD_DIM)
+    hb = tl.program_id(1).to(tl.int64)
+    h_offs = hb * BH + tl.arange(0, BH)
+    d_offs = tl.arange(0, HEAD_DIM)
+    h_in = h_offs < PADDED_HEADS
+    h_valid = h_offs < N_HEADS
 
-    if FUSE_K_NORM and h == PADDED_HEADS:
-        k_raw = tl.load(k_in_ptr + t * stride_ki_t + offs)
+    x = tl.load(
+        q_ptr + t * stride_q_t + h_offs[:, None] * stride_q_h + d_offs[None, :],
+        mask=h_valid[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-4)
+    scale = tl.exp2(tl.ceil(tl.log2(amax * (1.0 / 448.0))))
+    y = tl.minimum(tl.maximum(x / scale[:, None], -448.0), 448.0).to(tl.float8e4nv)
+    y = tl.where(h_valid[:, None], y, tl.zeros([BH, HEAD_DIM], dtype=tl.float8e4nv))
+    tl.store(
+        out_q_ptr + t * stride_oq_t + h_offs[:, None] * stride_oq_h + d_offs[None, :],
+        y,
+        mask=h_in[:, None],
+    )
+    w = tl.load(w_ptr + t * stride_w_t + h_offs, mask=h_valid, other=0.0).to(tl.float32)
+    ow = tl.where(h_valid, w * scale * weights_scale, 0.0)
+    tl.store(out_w_ptr + t * stride_ow_t + h_offs, ow, mask=h_in)
+
+    if FUSE_K_NORM and hb == 0:
+        k_raw = tl.load(k_in_ptr + t * stride_ki_t + d_offs)
         k_f32 = k_raw.to(tl.float32)
         mean = tl.sum(k_f32, axis=0) / HEAD_DIM
         diff = k_f32 - mean
         var = tl.sum(diff * diff, axis=0) / HEAD_DIM
-        y = diff * tl.rsqrt(var + k_eps)
+        ky = diff * tl.rsqrt(var + k_eps)
         if K_HAS_WEIGHT:
-            y = y * tl.load(k_w_ptr + offs).to(tl.float32)
+            ky = ky * tl.load(k_w_ptr + d_offs).to(tl.float32)
         if K_HAS_BIAS:
-            y = y + tl.load(k_b_ptr + offs).to(tl.float32)
-        tl.store(k_out_ptr + t * stride_ko_t + offs, y.to(k_raw.dtype))
-        return
+            ky = ky + tl.load(k_b_ptr + d_offs).to(tl.float32)
+        tl.store(k_out_ptr + t * stride_ko_t + d_offs, ky.to(k_raw.dtype))
 
-    oq_base = out_q_ptr + t * stride_oq_t + h * stride_oq_h + offs
 
-    if h < N_HEADS:
-        x = tl.load(q_ptr + t * stride_q_t + h * stride_q_h + offs).to(tl.float32)
-        amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-4)
-        scale = tl.exp2(tl.ceil(tl.log2(amax * (1.0 / 448.0))))
-        y = tl.minimum(tl.maximum(x / scale, -448.0), 448.0).to(tl.float8e4nv)
-        tl.store(oq_base, y)
-        w = tl.load(w_ptr + t * stride_w_t + h).to(tl.float32)
-        tl.store(out_w_ptr + t * stride_ow_t + h, w * scale * weights_scale)
-    else:
-        tl.store(oq_base, tl.zeros([HEAD_DIM], dtype=tl.float8e4nv))
-        tl.store(out_w_ptr + t * stride_ow_t + h, tl.full([], 0.0, dtype=tl.float32))
+def _select_index_q_bh(num_tokens: int, padded_heads: int) -> int:
+    # Batch 16 heads/CTA for large prefill (4.9x-5.3x faster than 1 head/CTA);
+    # keep finer parallelism for small decode batches so all 132 SMs stay busy.
+    if num_tokens >= 256 and padded_heads >= 16:
+        return 16
+    if num_tokens >= 64 and padded_heads >= 4:
+        return 4
+    return 1
 
 
 def quant_and_pad_index_q_triton(
@@ -244,7 +261,9 @@ def quant_and_pad_index_q_triton(
         q = q.contiguous()
     if weights.stride(-1) != 1:
         weights = weights.contiguous()
-    _quant_and_pad_index_q_kernel[(num_tokens, padded_heads)](
+    bh = _select_index_q_bh(num_tokens, padded_heads)
+    grid_h = triton.cdiv(padded_heads, bh)
+    _quant_and_pad_index_q_kernel[(num_tokens, grid_h)](
         q,
         weights,
         out_q,
@@ -266,6 +285,7 @@ def quant_and_pad_index_q_triton(
         N_HEADS=n_heads,
         PADDED_HEADS=padded_heads,
         HEAD_DIM=_INDEX_HEAD_DIM,
+        BH=bh,
         FUSE_K_NORM=False,
         K_HAS_WEIGHT=False,
         K_HAS_BIAS=False,
@@ -313,7 +333,9 @@ def quant_and_pad_index_q_and_k_norm_triton(
         k_in = k_in.contiguous()
     has_kw = k_weight is not None
     has_kb = k_bias is not None
-    _quant_and_pad_index_q_kernel[(num_tokens, padded_heads + 1)](
+    bh = _select_index_q_bh(num_tokens, padded_heads)
+    grid_h = triton.cdiv(padded_heads, bh)
+    _quant_and_pad_index_q_kernel[(num_tokens, grid_h)](
         q,
         weights,
         out_q,
@@ -335,6 +357,7 @@ def quant_and_pad_index_q_and_k_norm_triton(
         N_HEADS=n_heads,
         PADDED_HEADS=padded_heads,
         HEAD_DIM=_INDEX_HEAD_DIM,
+        BH=bh,
         FUSE_K_NORM=True,
         K_HAS_WEIGHT=has_kw,
         K_HAS_BIAS=has_kb,
