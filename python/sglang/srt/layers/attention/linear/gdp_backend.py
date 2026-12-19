@@ -202,6 +202,14 @@ def _fused_conv_split_enabled() -> bool:
     )
 
 
+def _verify_vsplit_enabled() -> bool:
+    return (
+        bool(get_platform().is_sm90)
+        and envs.SGLANG_OPT_GDP_VERIFY_VSPLIT.get()
+        and not batch_invariant_or_deterministic()
+    )
+
+
 def gdp_verify_flashinfer(
     *,
     layer: RadixLinearAttention,
@@ -219,6 +227,7 @@ def gdp_verify_flashinfer(
         tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
     ] = None,
     arena_indices: Optional[ArenaVerifyIndices] = None,
+    use_vsplit: bool = False,
 ) -> torch.Tensor:
     """Target verify of ``T`` chained draft tokens per row. The state after
     token ``t`` lands in ``scratch[scratch_rows[b], t]``; the live pool slot is
@@ -230,16 +239,51 @@ def gdp_verify_flashinfer(
     head_v_dim = value.shape[-1]
     if arena_indices is not None and num_draft_tokens > 1:
         pool = arena_state_pool(ssm_states, arena_indices.granule)
+        q_v = query.view(batch, num_draft_tokens, num_heads, head_k_dim)
+        k_v = key.view(batch, num_draft_tokens, n, num_heads, head_k_dim)
+        v_v = value.view(batch, num_draft_tokens, n, num_heads, head_v_dim)
+        a_v = a.view(batch, num_draft_tokens, num_heads)
+        b_v = b.view(batch, num_draft_tokens, n, num_heads)
+        if use_vsplit:
+            from sglang.kernels.ops.attention.gdp_verify_vsplit import (
+                can_use_gdp_verify_vsplit,
+                gdp_verify_vsplit_triton,
+            )
+
+            if can_use_gdp_verify_vsplit(
+                batch=batch,
+                num_heads=num_heads,
+                head_k_dim=head_k_dim,
+                head_v_dim=head_v_dim,
+                num_draft_tokens=num_draft_tokens,
+                pool=pool,
+                query=q_v,
+                key=k_v,
+                value=v_v,
+            ):
+                out = gdp_verify_vsplit_triton(
+                    q=q_v,
+                    k=k_v,
+                    v=v_v,
+                    a=a_v,
+                    b=b_v,
+                    a_log=layer.A_log,
+                    dt_bias=layer.dt_bias,
+                    pool=pool,
+                    initial_state_indices=arena_indices.committed,
+                    ssm_state_indices=arena_indices.scratch,
+                )
+                return out.view(num_tokens, num_heads, head_v_dim)
         out, _ = cake_gated_delta_product_mtp(
-            q=query.view(batch, num_draft_tokens, num_heads, head_k_dim),
-            k=key.view(batch, num_draft_tokens, n, num_heads, head_k_dim),
-            v=value.view(batch, num_draft_tokens, n, num_heads, head_v_dim),
+            q=q_v,
+            k=k_v,
+            v=v_v,
             initial_state=pool,
             initial_state_indices=arena_indices.committed,
             A_log=layer.A_log,
-            a=a.view(batch, num_draft_tokens, num_heads),
+            a=a_v,
             dt_bias=layer.dt_bias,
-            b=b.view(batch, num_draft_tokens, n, num_heads),
+            b=b_v,
             ssm_state_indices=arena_indices.scratch,
             disable_state_update=False,
             use_qk_l2norm=True,
@@ -452,6 +496,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
         self._verify_index_cache: Optional[tuple] = None
         self._arena_zero_seed_enabled = _arena_zero_seed_enabled()
         self._fused_conv_split_enabled = _fused_conv_split_enabled()
+        self._verify_vsplit_enabled = _verify_vsplit_enabled()
         self._use_cpu_cu_seqlens = _cpu_cu_seqlens_enabled()
         self._use_fused_prefill_prep = (
             self.prefill_backend == "cake" and _fused_prefill_prep_enabled()
@@ -820,6 +865,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
             num_draft_tokens=num_draft_tokens,
             precomputed=precomputed,
             arena_indices=arena_indices,
+            use_vsplit=self._verify_vsplit_enabled,
         )
 
     def _prefill(
