@@ -25,8 +25,23 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.kernels.ops.mamba.causal_conv1d_triton import PAD_SLOT_ID
 from sglang.srt.utils.triton_utils import next_power_of_2
+
+
+@cache_once
+def _jit_sm90_gdp_conv_split():
+    return load_jit(
+        "sm90_gdp_conv_split",
+        cuda_files=["attention/sm90_gdp_conv_split.cuh"],
+        cuda_wrappers=[
+            (
+                "run_t4_s6",
+                "sglang::sm90_gdp_conv_split::Sm90GdpConvSplit::run_t4_s6",
+            ),
+        ],
+    )
 
 
 @triton.jit
@@ -72,6 +87,7 @@ def _causal_conv1d_update_gdp_split_kernel(
     NP2_STATELEN: tl.constexpr,
     NP2_WINDOW_COLS: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    SCATTER_KV_BY_INTER_IDX: tl.constexpr,
 ):
     idx_seq = tl.program_id(0)
     if idx_seq >= batch:
@@ -89,6 +105,8 @@ def _causal_conv1d_update_gdp_split_kernel(
     inter_batch_coord = tl.load(
         intermediate_state_indices_ptr + idx_seq * stride_inter_indices
     ).to(tl.int64)
+    if SCATTER_KV_BY_INTER_IDX and inter_batch_coord < 0:
+        return
 
     # STEP 1: read prior conv state columns (KERNEL_WIDTH == 4 -> 3 prior cols)
     cs_base = (
@@ -193,13 +211,14 @@ def _causal_conv1d_update_gdp_split_kernel(
 
         acc = acc / (1.0 + tl.exp(-acc))
 
+        kv_row = inter_batch_coord if SCATTER_KV_BY_INTER_IDX else idx_seq
         tl.store(
-            v_out_ptr + idx_seq * stride_v_seq + idx_token * stride_v_tok + idx_feats,
+            v_out_ptr + kv_row * stride_v_seq + idx_token * stride_v_tok + idx_feats,
             acc,
             mask=m_v,
         )
         tl.store(
-            k_out_ptr + idx_seq * stride_k_seq + idx_token * stride_k_tok + k_feats,
+            k_out_ptr + kv_row * stride_k_seq + idx_token * stride_k_tok + k_feats,
             acc,
             mask=m_k,
         )
@@ -241,8 +260,15 @@ def causal_conv1d_update_gdp_split(
     head_k_dim: int,
     head_v_dim: int,
     pad_slot_id: int = PAD_SLOT_ID,
+    replay_v_layer: Optional[torch.Tensor] = None,
+    replay_k_layer: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Run width-4 SiLU causal conv1d update and emit contiguous ``(q, k, v)``."""
+    """Run width-4 SiLU causal conv1d update and emit contiguous ``(q, k, v)``.
+
+    When ``replay_v_layer`` and ``replay_k_layer`` (shaped ``[R, T, ...]``) are
+    provided, V and K are written directly into row ``intermediate_state_indices[b]``
+    of those buffers with zero extra memory traffic or launches.
+    """
     x = mixed_qkv.view(batch, num_draft_tokens, -1)
     dim = x.shape[2]
     value_dim = num_householder * num_heads * head_v_dim
@@ -251,12 +277,17 @@ def causal_conv1d_update_gdp_split(
     assert value_dim + key_dim + query_dim == dim
 
     num_cache_lines, _, state_len = conv_state.shape
-    v_out = torch.empty(
-        (batch, num_draft_tokens, value_dim), dtype=x.dtype, device=x.device
-    )
-    k_out = torch.empty(
-        (batch, num_draft_tokens, key_dim), dtype=x.dtype, device=x.device
-    )
+    scatter_kv = replay_v_layer is not None and replay_k_layer is not None
+    if scatter_kv:
+        v_out = replay_v_layer.view(replay_v_layer.shape[0], replay_v_layer.shape[1], value_dim)
+        k_out = replay_k_layer.view(replay_k_layer.shape[0], replay_k_layer.shape[1], key_dim)
+    else:
+        v_out = torch.empty(
+            (batch, num_draft_tokens, value_dim), dtype=x.dtype, device=x.device
+        )
+        k_out = torch.empty(
+            (batch, num_draft_tokens, key_dim), dtype=x.dtype, device=x.device
+        )
     q_out = torch.empty(
         (batch, num_draft_tokens, query_dim), dtype=x.dtype, device=x.device
     )
@@ -264,8 +295,8 @@ def causal_conv1d_update_gdp_split(
         num_tokens = batch * num_draft_tokens
         return (
             q_out.view(num_tokens, num_heads, head_k_dim),
-            k_out.view(num_tokens, num_householder, num_heads, head_k_dim),
-            v_out.view(num_tokens, num_householder, num_heads, head_v_dim),
+            k_out if scatter_kv else k_out.view(num_tokens, num_householder, num_heads, head_k_dim),
+            v_out if scatter_kv else v_out.view(num_tokens, num_householder, num_heads, head_v_dim),
         )
 
     stride_inter_seq, stride_inter_step, stride_inter_dim, stride_inter_win = (
@@ -275,6 +306,74 @@ def causal_conv1d_update_gdp_split(
         intermediate_conv_window.stride(3),
     )
     dedup_conv_window = stride_inter_step == stride_inter_win
+    if (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.stride(2) == 1
+        and num_draft_tokens == 4
+        and state_len == 3
+        and dedup_conv_window
+        and stride_inter_win == 1
+        and stride_inter_dim == 6
+        and conv_state.dtype == torch.bfloat16
+        and conv_state.stride(2) == 1
+        and conv_state.stride(1) == 3
+        and weight.dtype in (torch.float32, torch.bfloat16)
+        and weight.stride(1) == 1
+        and weight.stride(0) == 4
+        and value_dim % 128 == 0
+        and key_dim % 128 == 0
+        and dim % 128 == 0
+        and conv_state.data_ptr() % 16 == 0
+        and intermediate_conv_window.data_ptr() % 16 == 0
+        and conv_state_indices.stride(0) == 1
+        and intermediate_state_indices.stride(0) == 1
+        and torch.cuda.get_device_capability(x.device)[0] >= 9
+    ):
+        from sglang.srt.layers.quantization.mxfp8_input import (
+            batch_invariant_or_deterministic,
+        )
+
+        if not batch_invariant_or_deterministic():
+            cs_idx_i32 = (
+                conv_state_indices
+                if conv_state_indices.dtype == torch.int32
+                else conv_state_indices.to(torch.int32)
+            )
+            inter_idx_i32 = (
+                intermediate_state_indices
+                if intermediate_state_indices.dtype == torch.int32
+                else intermediate_state_indices.to(torch.int32)
+            )
+            _jit_sm90_gdp_conv_split().run_t4_s6(
+                x,
+                weight,
+                conv_state,
+                cs_idx_i32,
+                intermediate_conv_window,
+                inter_idx_i32,
+                v_out,
+                k_out,
+                q_out,
+                value_dim,
+                key_dim,
+                pad_slot_id,
+                scatter_kv,
+                weight.dtype == torch.float32,
+            )
+            num_tokens = batch * num_draft_tokens
+            if scatter_kv:
+                return (
+                    q_out.view(num_tokens, num_heads, head_k_dim),
+                    replay_k_layer,
+                    replay_v_layer,
+                )
+            return (
+                q_out.view(num_tokens, num_heads, head_k_dim),
+                k_out.view(num_tokens, num_householder, num_heads, head_k_dim),
+                v_out.view(num_tokens, num_householder, num_heads, head_v_dim),
+            )
+
     block_n = 128 if (value_dim % 128 == 0 and key_dim % 128 == 0) else 64
     grid = (batch, triton.cdiv(dim, block_n))
     np2_statelen = next_power_of_2(state_len)
@@ -322,10 +421,17 @@ def causal_conv1d_update_gdp_split(
         NP2_STATELEN=np2_statelen,
         NP2_WINDOW_COLS=np2_window_cols,
         BLOCK_N=block_n,
+        SCATTER_KV_BY_INTER_IDX=scatter_kv,
         num_warps=4,
     )
 
     num_tokens = batch * num_draft_tokens
+    if scatter_kv:
+        return (
+            q_out.view(num_tokens, num_heads, head_k_dim),
+            replay_k_layer,
+            replay_v_layer,
+        )
     return (
         q_out.view(num_tokens, num_heads, head_k_dim),
         k_out.view(num_tokens, num_householder, num_heads, head_k_dim),

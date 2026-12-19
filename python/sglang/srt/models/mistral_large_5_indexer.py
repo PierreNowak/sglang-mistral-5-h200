@@ -154,9 +154,26 @@ class MistralLarge5Indexer(nn.Module):
             )
             self._wk_weights_ready = True
 
-    def forward(self, hidden_states: torch.Tensor) -> dict[str, torch.Tensor]:
+    def forward(
+        self, hidden_states: torch.Tensor, *, need_q: bool = True
+    ) -> dict[str, Optional[torch.Tensor]]:
         """The sparse MQA backend's index inputs: E4M3 queries [T, padded_heads, 128],
-        FP32 head weights [T, padded_heads] and BF16 keys [T, 128]."""
+        FP32 head weights [T, padded_heads] and BF16 keys [T, 128].
+
+        When ``need_q=False`` (e.g. short-context eager extend where all causal
+        keys fit inside ``index_topk``), only the keys are projected and
+        normalized so the index-key cache stays populated for future turns while
+        skipping unused query/weight projections.
+        """
+        if not need_q:
+            k_raw, _ = self.wk(hidden_states)
+            k = self.k_norm(k_raw)
+            return {
+                "mqa_index_q": None,
+                "mqa_index_k": k,
+                "mqa_index_weights": None,
+            }
+
         from sglang.kernels.ops.quantization.act_quant_triton import act_quant
 
         num_tokens = hidden_states.shape[0]

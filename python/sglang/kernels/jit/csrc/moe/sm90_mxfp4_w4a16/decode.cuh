@@ -450,12 +450,19 @@ DEVI float rcp_ftz(float x) {
 // silu(gate) * up = gate * up * sigmoid(gate), with gke = -log2(e) * gate scale and
 // gs2 = gate scale * up scale.
 DEVI float clamped_relu2_scalar(float x) {
-  // Exact Mistral 5 BF16 rounding point: 16.0 * tanh(x / 16.0) -> BF16 -> relu^2
+  // Exact Mistral 5 BF16 rounding point: 16.0 * tanh(x / 16.0) -> BF16 -> relu^2.
+  // For x <= 0, tanh(x/16) <= 0 so relu(bf16(16*tanh(x/16)))^2 == 0 bitwise-exactly.
+  if (x <= 0.f) return 0.f;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  float t;
+  asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(x * 0.0625f));
+  float c = 16.f * t;
+#else
   float c = 16.f * tanhf(x * 0.0625f);
+#endif
   u16 c_bf = f2bf(c);
   float cf = bf_lo((u32)c_bf);
-  float r = cf > 0.f ? cf : 0.f;
-  return r * r;
+  return cf * cf;
 }
 DEVI u32 clamped_relu2_bf2(const float* rr, float gsc) {
   const float2 v = *AS(const float2, rr);
@@ -558,7 +565,7 @@ struct DecodeLayout {
   static constexpr int RB = 32 * RW, RGS = RB / 16, KST = 256 * KW, T = 8 * NT, XP = KST * 2 + 16, WB = RGS * 2048 * KW;
   static constexpr int WGMIN = KW == 1 ? 3 : 99;
   static constexpr bool HASWG = WGMIN < 99;
-  static constexpr int SRG = 256, SB = RGS * SRG * KW;
+  static constexpr int SRG = 128, SB = RGS * SRG * KW;
   static constexpr int XB = HB ? 16 * XP : T * XP;
   static constexpr int STAGE = HASWG ? (WB + SB + XB + 1023) / 1024 * 1024 : (WB + SB + XB + 127) / 128 * 128;
   static constexpr int HDR_BYTES = (512 + 4 * kMaxLocalExperts + 127) / 128 * 128;
@@ -761,7 +768,7 @@ DEVI void moe_body(const Params& P) {
     }
   }
   if constexpr (MOE_FSTV) {
-    static_assert(sizeof(StageInfo) == 48 && ST1X > NS, "wp32_fst layout");
+    static_assert(sizeof(StageInfo) == 48 && ST1X >= NS, "wp32_fst layout");
     if (warp == 8) {
       bar_arrive(2, 384);
       wp32_fst<KW, kHidden, kInter>(
@@ -1107,7 +1114,7 @@ DEVI void moe_body(const Params& P) {
                 const int lc = pc ^ (tok & 7);
                 u32 h[4];
                 for (int e2 = 0; e2 < 4; ++e2) {
-                  const int il = 64 * c64l + 16 * e2 + 4 * (lc >> 1) + 2 * (lc & 1);
+                  const int il = 64 * c64l + 8 * lc + 2 * e2;
                   h[e2] = ld2(tok, il);
                 }
                 *AS(uint4, dt + ((size_t)(n64 * f.rb + c64l) * T + tok) * 64 + pc * 8) =
@@ -1119,7 +1126,7 @@ DEVI void moe_body(const Params& P) {
                 const int tok = o / (RB / 8), j8 = o - tok * (RB / 8);
                 u32 h[4];
                 for (int q = 0; q < 4; ++q)
-                  h[q] = ld2(tok, 8 * j8 + 2 * q);
+                  h[q] = ld2(tok, 64 * (j8 >> 3) + 2 * (16 * (j8 & 1) + 4 * q + ((j8 & 7) >> 1)));
                 const int ig = RB * f.rb + 8 * j8;
                 *AS(uint4, AS(u8, P.inter) + (((size_t)f.tile * ST1H + ig / KST) * T + tok) * XP + (ig % KST) * 2) =
                     make_uint4(h[0], h[1], h[2], h[3]);
@@ -1331,6 +1338,7 @@ DEVI void moe_body(const Params& P) {
             st_first = NS;
             it += NS;
             csrc += NS * cstep;
+            if (st_first == nst && epi_item) nb_le = it - 1;
           }
         }
         for (int st = st_first; st < nst; ++st, ++it) {
@@ -1427,7 +1435,7 @@ DEVI void moe_body(const Params& P) {
           }
           __syncwarp();
           if constexpr (WSC) {
-            static_assert(WB == 32768 && (SB == 4096 || SB == 3072) && RGS == 16);
+            static_assert(WB == 32768 && (SB == 2048 || SB == 4096 || SB == 3072) && RGS == 16);
             if (lane == 0) bulk_g2s(stage0 + s * STAGE, wblock(kc0), WB + SB, full, pol_w);
           } else if (lane < nkw * 2)
             bulk_g2s(stage0 + s * STAGE + cdst, csrc, cbytes, full, pol_w);
@@ -1521,7 +1529,7 @@ DEVI void moe_body(const Params& P) {
   int q_epi = 0, q_sig_c = 0;
   const int g = lane >> 2, tig = lane & 3;
 #define MOE_WOFF ((kw * RGS + rw * 2) * 2048 + lane * 16)
-#define MOE_SOFF (WB + (kw * RGS + rw * 2) * SRG + lane * 16)
+#define MOE_SOFF (WB + (kw * RGS + rw * 2) * SRG + (lane >> 1) * 16)
 #define MOE_XOFF (WB + SB + g * XP + kw * 512 + tig * 32)
 #define MOE_STG(a, b, c) stg[(kw * T + (b) * 8 + 2 * tig + ((c) & 1)) * SP + 16 * (2 * rw + (a)) + g + 8 * ((c) >> 1)]
   constexpr int kAcc2NT = NT;

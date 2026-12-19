@@ -43,10 +43,9 @@ struct Sm90Mxfp4DecodeMoE {
   template <int RW, int NT, int NS, int MW>
   static constexpr int ring_depth() {
     constexpr int KW = 8 / RW;
-    constexpr bool IT2K = NT == 4 && MW == 1;
     constexpr int st1h = (kNkc2 + KW - 1) / KW;
     int a = NS;
-    int b = kNkc1 / KW - (IT2K ? 1 : 0);
+    int b = kNkc1 / KW;
     int c = st1h;
     int m = a < b ? a : b;
     return m < c ? m : c;
@@ -84,11 +83,16 @@ struct Sm90Mxfp4DecodeMoE {
       cfg.blockDim = dim3(384);
       cfg.dynamicSmemBytes = smem;
       cfg.stream = stream;
+      cudaLaunchAttribute attrs[1];
+      attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+      attrs[0].val.programmaticStreamSerializationAllowed = 1;
+      cfg.attrs = attrs;
+      cfg.numAttrs = 1;
       CHECK_CUDA(cudaLaunchKernelEx(&cfg, fn, p));
     }
   };
 
-  using SmallestCfg = std::conditional_t<kUseHalfBlocks, Cfg<4, 4, 4, 1>, Cfg<8, 4, 2, 1>>;
+  using SmallestCfg = std::conditional_t<kUseHalfBlocks, Cfg<4, 4, 4, 1>, Cfg<8, 4, 3, 1>>;
 
   template <class F>
   static void dispatch_decode(int M, F&& fn) {
@@ -96,13 +100,13 @@ struct Sm90Mxfp4DecodeMoE {
       if (M <= 16) {
         fn.template operator()<SmallestCfg>(232448);
       } else if (M <= 32) {
-        fn.template operator()<Cfg<8, 4, 2, 1>>(232448);
+        fn.template operator()<Cfg<8, 4, 4, 1>>(232448);
       } else if (M <= 64) {
-        fn.template operator()<Cfg<8, 4, 2, 2>>(232448);
+        fn.template operator()<Cfg<8, 4, 4, 2>>(232448);
       } else if (M <= 128) {
-        fn.template operator()<Cfg<8, 8, 2, 4>>(228352);
+        fn.template operator()<Cfg<8, 4, 3, 4>>(232448);
       } else if (M <= 256) {
-        fn.template operator()<Cfg<8, 8, 2, 8>>(232448);
+        fn.template operator()<Cfg<8, 8, 3, 8>>(232448);
       } else if (M <= 512) {
         fn.template operator()<Cfg<8, 8, 2, 16>>(228352);
       } else {
@@ -112,13 +116,13 @@ struct Sm90Mxfp4DecodeMoE {
       if (M <= 16) {
         fn.template operator()<SmallestCfg>(232448);
       } else if (M <= 32) {
-        fn.template operator()<Cfg<8, 4, 2, 1>>(232448);
+        fn.template operator()<Cfg<8, 4, 3, 1>>(232448);
       } else if (M <= 64) {
-        fn.template operator()<Cfg<8, 4, 2, 2>>(232448);
+        fn.template operator()<Cfg<8, 4, 3, 2>>(232448);
       } else if (M <= 128) {
-        fn.template operator()<Cfg<8, 8, 2, 4>>(228352);
+        fn.template operator()<Cfg<8, 4, 3, 4>>(232448);
       } else if (M <= 256) {
-        fn.template operator()<Cfg<8, 8, 2, 8>>(232448);
+        fn.template operator()<Cfg<8, 4, 3, 8>>(232448);
       } else {
         fn.template operator()<Cfg<8, 8, 2, 16>>(228352);
       }

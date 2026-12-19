@@ -213,7 +213,7 @@ struct Sm90Mxfp4PrefillMoE {
     sglang::host::runtime::set_max_dynamic_smem_per_device<kernel>(dev, pf::kSmemBytes);
 
     cudaLaunchConfig_t config{};
-    cudaLaunchAttribute attrs[1];
+    cudaLaunchAttribute attrs[2];
     config.gridDim = dim3(grid);
     config.blockDim = dim3(384);
     config.dynamicSmemBytes = pf::kSmemBytes;
@@ -222,8 +222,10 @@ struct Sm90Mxfp4PrefillMoE {
     attrs[0].val.clusterDim.x = 2;
     attrs[0].val.clusterDim.y = 1;
     attrs[0].val.clusterDim.z = 1;
+    attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attrs[1].val.programmaticStreamSerializationAllowed = 1;
     config.attrs = attrs;
-    config.numAttrs = 1;
+    config.numAttrs = 2;
 
     const int64_t launches = (M + chunk_tokens - 1) / chunk_tokens;
     for (int64_t i = 0; i < launches; ++i) {
@@ -235,6 +237,15 @@ struct Sm90Mxfp4PrefillMoE {
     const int fin_grid = static_cast<int>(M * kCtasPerRow);
     if (topk == 10) {
       pf::moe_finalize_fast_kernel<kH, 10><<<fin_grid, 256, 0, stream>>>(
+          static_cast<const u16*>(recv.data_ptr()),
+          static_cast<const int*>(topk_ids.data_ptr()),
+          static_cast<const float*>(topk_weights.data_ptr()),
+          static_cast<u16*>(out.data_ptr()),
+          static_cast<int>(M),
+          static_cast<int>(num_experts),
+          topk);
+    } else if (topk == 8) {
+      pf::moe_finalize_fast_kernel<kH, 8><<<fin_grid, 256, 0, stream>>>(
           static_cast<const u16*>(recv.data_ptr()),
           static_cast<const int*>(topk_ids.data_ptr()),
           static_cast<const float*>(topk_weights.data_ptr()),

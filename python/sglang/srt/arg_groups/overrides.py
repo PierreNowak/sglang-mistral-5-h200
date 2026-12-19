@@ -283,7 +283,14 @@ def mamba_path_state_cap_of(cfg: Any) -> int:
     """The per-path Mamba state cap the tree enforces."""
     if cfg.mamba_max_states_per_path is not None:
         return cfg.mamba_max_states_per_path
-    return 1 if cfg.hybrid_cache_checkpoints_level < 3 else -1
+    if cfg.hybrid_cache_checkpoints_level >= 3:
+        return -1
+    if (
+        cfg.hybrid_cache_checkpoints_level == 2
+        and envs.SGLANG_OPT_MAMBA_PROMPT_END_CHECKPOINT.get()
+    ):
+        return 2
+    return 1
 
 
 def collect_model_override_declarations(

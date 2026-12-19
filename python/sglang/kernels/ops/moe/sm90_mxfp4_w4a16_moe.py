@@ -40,6 +40,20 @@ _SUPPORTED_CLAMP_LIMIT = 16.0
 _MAX_SUPPORTED_EXPERTS = 512
 _MAX_SUPPORTED_TOPK = 16
 _PREFILL_MIN_M = 896
+
+
+def _prefill_min_m(max_chunk_m: int, intermediate_size: int = 0) -> int:
+    """Minimum token count to dispatch to the 2-CTA prefill kernel.
+
+    For wide-intermediate shapes (e.g. Mistral 5 Flash I=7168, E_local<=128),
+    the 2-CTA prefill kernel ties decode at M=512 (953us vs 952us) and beats
+    decode by 1.37x at M=1024 (1359us vs 1868us); dispatch at M>=512.
+    For narrower shapes with E_local<=128 (max_chunk_m>=1024), keep 1025;
+    for E_local>128 (max_chunk_m==512), keep 896.
+    """
+    if max_chunk_m >= 1024 and intermediate_size >= 6144:
+        return 768
+    return 1025 if max_chunk_m >= 1024 else _PREFILL_MIN_M
 _PREFILL_CHUNK_TOKENS = 8192
 _PREFILL_MAX_M = 8192
 
@@ -303,12 +317,25 @@ def _pack_mxfp4_batch(
     packed_u8: torch.Tensor,
     sf_u8: torch.Tensor,
     enc: torch.Tensor,
+    pi_inv: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pack a batch of ``[B, R, K/2]`` MXFP4 weights + ``[B, R, K/32]`` UE8M0 scales."""
     B, R, half_k = packed_u8.shape
     K = half_k * 2
     kc = K // 256
     r_blk = R // 256
+
+    if pi_inv is not None:
+        packed_u8 = (
+            packed_u8.view(B, R // 64, 32, 2, half_k)[:, :, pi_inv]
+            .reshape(B, R, half_k)
+            .contiguous()
+        )
+        sf_u8 = (
+            sf_u8.view(B, R // 64, 32, 2, -1)[:, :, pi_inv]
+            .reshape(B, R, -1)
+            .contiguous()
+        )
 
     codes = torch.stack((packed_u8 & 15, packed_u8 >> 4), dim=-1).reshape(B, R, K)
     sf_i32 = sf_u8.to(torch.int32)
@@ -332,11 +359,11 @@ def _pack_mxfp4_batch(
         pairs ^= enc[i][c[:, :, 2 * i] | (c[:, :, 2 * i + 1] << 4)]
     del c
 
-    sb16 = e_stored.repeat_interleave(2, dim=2)
+    # Deduplicated MXFP4 (per-32) UE8M0 scales: 2048 B per 256x256 block (128 B/RG).
     scales = (
-        sb16.reshape(B, R // 32, 2, 2, 8, kc, 4, 4)
+        e_stored.reshape(B, R // 32, 2, 2, 8, kc, 4, 2)
         .permute(0, 5, 1, 4, 7, 2, 6, 3)
-        .reshape(B, kc, r_blk, 4096)
+        .reshape(B, kc, r_blk, 2048)
         .contiguous()
     )
     packed_out = torch.cat(
@@ -350,6 +377,7 @@ def pack_mxfp4_weights(
     weight_u8: torch.Tensor,
     scale_u8: torch.Tensor,
     batch_size: int = 16,
+    permute_g1_slab: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pack ``[E, R, K/2]`` uint8 MXFP4 weights + ``[E, R, K/32]`` UE8M0 scales."""
     E, R, half_k = weight_u8.shape
@@ -359,7 +387,14 @@ def pack_mxfp4_weights(
     device = weight_u8.device
     enc = _get_enc_table(device)
 
-    packed = torch.empty((E, kc, r_blk, 36864), dtype=torch.uint8, device=device)
+    pi_inv = None
+    if permute_g1_slab:
+        s = torch.arange(32, device=device)
+        wq, wa = s >> 2, s & 3
+        pi = 16 * (wq & 1) + 4 * wa + (wq >> 1)
+        pi_inv = torch.argsort(pi)
+
+    packed = torch.empty((E, kc, r_blk, 34816), dtype=torch.uint8, device=device)
     gs = torch.empty((E,), dtype=torch.float32, device=device)
     for e0 in range(0, E, batch_size):
         e1 = min(e0 + batch_size, E)
@@ -367,6 +402,7 @@ def pack_mxfp4_weights(
             packed_u8=weight_u8[e0:e1],
             sf_u8=scale_u8[e0:e1],
             enc=enc,
+            pi_inv=pi_inv,
         )
         packed[e0:e1].copy_(p_blk)
         gs[e0:e1].copy_(g_blk)
@@ -433,7 +469,9 @@ def prepare_sm90_mxfp4_xdec_layer(layer: torch.nn.Module) -> None:
 
     w13_u8 = layer.w13_weight.data.view(torch.uint8)
     s13_u8 = layer.w13_weight_scale.data.view(torch.uint8)
-    w13_packed, gs13 = pack_mxfp4_weights(weight_u8=w13_u8, scale_u8=s13_u8)
+    w13_packed, gs13 = pack_mxfp4_weights(
+        weight_u8=w13_u8, scale_u8=s13_u8, permute_g1_slab=True
+    )
     delattr(layer, "w13_weight")
     delattr(layer, "w13_weight_scale")
     torch.cuda.empty_cache()
@@ -528,10 +566,11 @@ def run_sm90_mxfp4_xdec_moe(
         device=x.device, decode_mod=state.decode_mod, max_chunk_m=state.max_chunk_m
     )
 
+    prefill_min_m = _prefill_min_m(state.max_chunk_m, state.intermediate_size)
     if (
         state.prefill_mod is not None
         and envs.SGLANG_OPT_SM90_MXFP4_W4A16_PREFILL.get()
-        and M >= _PREFILL_MIN_M
+        and M >= prefill_min_m
         and (
             not torch.cuda.is_current_stream_capturing()
             or _has_prefill_workspace(
@@ -556,7 +595,7 @@ def run_sm90_mxfp4_xdec_moe(
         for m0 in range(0, M, max_m):
             m1 = min(m0 + max_m, M)
             slice_m = m1 - m0
-            if slice_m >= _PREFILL_MIN_M:
+            if slice_m >= prefill_min_m:
                 state.prefill_mod.run(
                     x[m0:m1],
                     ids[m0:m1],

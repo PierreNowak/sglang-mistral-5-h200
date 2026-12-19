@@ -95,8 +95,8 @@ def dsv3_fused_a_gemm(
 
 @cache_once
 def dsv3_fused_a_gemm_fp8_module(k: int, n: int, packed_scales: bool) -> Module:
-    if not current_arch().is_sm(10):
-        raise RuntimeError("dsv3_fused_a_gemm_fp8 is validated on SM10x only")
+    if not (current_arch().is_sm(9) or current_arch().is_sm(10)):
+        raise RuntimeError("dsv3_fused_a_gemm_fp8 is validated on SM90/SM10x only")
     args = make_cpp_args(k, n, packed_scales, is_arch_support_pdl())
     return load_jit(
         "dsv3_fused_a_gemm_fp8",

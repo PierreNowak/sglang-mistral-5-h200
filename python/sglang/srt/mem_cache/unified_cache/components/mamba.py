@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     EvictParams,
@@ -1013,10 +1014,15 @@ class MambaComponent(TreeComponent):
         if branching_seqlen is not None and checkpoint_len == branching_seqlen:
             return False
         completed_len = req.extend_end if req.bidir_prefix_len >= 0 else token_ids_len
-        return not (
-            get_disagg().disaggregation_mode == "prefill"
-            and completed_len >= len(req.origin_input_ids)
-        )
+        if completed_len >= len(req.origin_input_ids):
+            if get_disagg().disaggregation_mode == "prefill":
+                return False
+            if (
+                self.checkpoints_level >= 2
+                and envs.SGLANG_OPT_MAMBA_PROMPT_END_CHECKPOINT.get()
+            ):
+                return False
+        return True
 
     # A state-only block-bidirectional prefill ends where its key ends,
     # so keeping its exact state spares later questions a recompute.

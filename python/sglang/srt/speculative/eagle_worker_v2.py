@@ -309,6 +309,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if not self.target_embed_and_head_shared:
             self._share_target_embed_and_head()
         self._init_draft_probs_vocab_scatter()
+        self._static_draft_probs_buf: Optional[torch.Tensor] = None
         # The draft samples over its own logits: a hot-token map narrows them below the
         # target vocabulary, to widths the fused kernel may not take.
         self.use_fused_draft_sample = (
@@ -638,6 +639,20 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 f"num_tokens_per_req={self.topk}, bs={capture_bs}, "
                 f"avail mem={before_mem:.2f} GB",
             )
+            if (
+                get_spec().speculative_use_rejection_sampling
+                and not self.draft_probs_need_vocab_scatter
+                and capture_bs
+            ):
+                self._static_draft_probs_buf = torch.empty(
+                    (
+                        max(capture_bs),
+                        self.speculative_num_steps,
+                        self.draft_probs_vocab_size,
+                    ),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
             self.cuda_graph_runner = draft_runner_cls(self)
             after_mem = get_available_gpu_memory(self.device, self.gpu_id)
             capture_time = time.perf_counter() - tic
@@ -852,12 +867,37 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     self.cuda_graph_runner.execute(forward_batch)
                 )
                 if draft_probs is not None:
-                    # draft_probs is the one graph output read after the target
-                    # forward rather than by it, and it points into the graph's
-                    # private memory pool. The pool recycles that block in the
-                    # meantime -- in practice the DSA top-k mask lands there and
-                    # eagle_sample sees -inf. Copy out at the boundary.
-                    draft_probs = draft_probs.clone()
+                    # When draft_forward already wrote directly into
+                    # self._static_draft_probs_buf[:bs], zero copy is needed.
+                    buf = self._static_draft_probs_buf
+                    if (
+                        buf is None
+                        or draft_probs.data_ptr() != buf.data_ptr()
+                    ):
+                        bs_dp = draft_probs.shape[0]
+                        if (
+                            buf is None
+                            or buf.shape[0] < bs_dp
+                            or buf.shape[1:] != draft_probs.shape[1:]
+                            or buf.dtype != draft_probs.dtype
+                            or buf.device != draft_probs.device
+                        ):
+                            max_bs_dp = max(
+                                bs_dp,
+                                int(
+                                    getattr(self.cuda_graph_runner, "max_bs", bs_dp)
+                                    or bs_dp
+                                ),
+                            )
+                            buf = torch.empty(
+                                (max_bs_dp, *draft_probs.shape[1:]),
+                                dtype=draft_probs.dtype,
+                                device=draft_probs.device,
+                            )
+                            self._static_draft_probs_buf = buf
+                        staged_dp = buf[:bs_dp]
+                        staged_dp.copy_(draft_probs)
+                        draft_probs = staged_dp
             else:
                 if (
                     not forward_batch.forward_mode.is_idle()
@@ -932,8 +972,24 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # draft distribution, so skip building it.
         needs_draft_probs = get_spec().speculative_use_rejection_sampling and not greedy
         draft_probs_list: Optional[List[torch.Tensor]] = None
+        direct_draft_probs: Optional[torch.Tensor] = None
         if needs_draft_probs:
-            draft_probs_list = [spec_info.draft_probs]
+            buf = self._static_draft_probs_buf
+            bs_cur = forward_batch.batch_size
+            if (
+                not self.draft_probs_need_vocab_scatter
+                and buf is not None
+                and spec_info.draft_probs is not None
+                and bs_cur <= buf.shape[0]
+                and self.speculative_num_steps == buf.shape[1]
+                and spec_info.draft_probs.shape[-1] == buf.shape[2]
+                and spec_info.draft_probs.dtype == buf.dtype
+                and spec_info.draft_probs.device == buf.device
+            ):
+                direct_draft_probs = buf[:bs_cur]
+                direct_draft_probs[:, 0].copy_(spec_info.draft_probs)
+            else:
+                draft_probs_list = [spec_info.draft_probs]
 
         topk1_chain_fits = (
             self.topk == 1
@@ -1026,6 +1082,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
                 if needs_draft_probs:
+                    dp_out = (
+                        direct_draft_probs[:, i + 1]
+                        if direct_draft_probs is not None
+                        else None
+                    )
                     probs, topk_p, topk_index = sample_draft_proposal(
                         logits_output.next_token_logits,
                         forward_batch.sampling_info.temperatures,
@@ -1034,8 +1095,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         positions=forward_batch.positions + 1,
                         draft_step=i + 1,
                         fused=self.use_fused_draft_sample,
+                        out=dp_out,
                     )
-                    draft_probs_list.append(probs)
+                    if draft_probs_list is not None:
+                        draft_probs_list.append(probs)
                     forward_batch.positions.add_(1)
                 elif self.topk == 1:
                     if fold is not None:
@@ -1094,7 +1157,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 score_list, token_list, parents_list, self.speculative_num_draft_tokens
             )
 
-        draft_probs = self._build_verify_draft_probs(draft_probs_list, draft_tokens)
+        if direct_draft_probs is not None:
+            draft_probs = direct_draft_probs
+        else:
+            draft_probs = self._build_verify_draft_probs(draft_probs_list, draft_tokens)
         return parent_list, top_scores_index, draft_tokens, draft_probs
 
     def _build_verify_draft_probs(

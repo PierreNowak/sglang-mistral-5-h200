@@ -210,6 +210,14 @@ def _verify_vsplit_enabled() -> bool:
     )
 
 
+def _verify_replay_fold_enabled() -> bool:
+    return (
+        bool(get_platform().is_sm90)
+        and envs.SGLANG_OPT_GDP_VERIFY_REPLAY_FOLD.get()
+        and not batch_invariant_or_deterministic()
+    )
+
+
 def gdp_verify_flashinfer(
     *,
     layer: RadixLinearAttention,
@@ -354,6 +362,12 @@ class GDPTrackPlan(msgspec.Struct, frozen=True):
     # One-row extend that splits: the cut, so the two passes read contiguous
     # token slices instead of gathered copies.
     split_cut: Optional[int] = None
+    # Multi-row split extend: fused permutation [first_tokens | second_tokens]
+    # so gdp_unpack_and_l2norm_triton + gdp_gates_triton write contiguous slices
+    # directly, eliminating 10 index_select gathers per layer.
+    split_token_order: Optional[torch.Tensor] = None
+    split_inv_token_order: Optional[torch.Tensor] = None
+    split_perm_cut: Optional[int] = None
 
 
 def _build_extend_cu_seqlens_cpu(
@@ -434,6 +448,10 @@ def build_gdp_track_plan(
 
     first_tokens = first_cu = second_tokens = second_cu = None
     first_cu_cpu = second_cu_cpu = None
+    split_token_order = None
+    split_inv_token_order = None
+    split_perm_cut = None
+    split_cut = split[0] if len(extend_lens) == 1 and 0 in split else None
     if split:
         first, first_lens, second, second_lens = [], [], [], []
         for row, length in enumerate(extend_lens):
@@ -448,10 +466,21 @@ def build_gdp_track_plan(
         second_acc = list(itertools.accumulate(second_lens, initial=0))
         first_cu_cpu = torch.tensor(first_acc, dtype=torch.int32)
         second_cu_cpu = torch.tensor(second_acc, dtype=torch.int32)
-        first_tokens = async_h2d_tensor(torch.cat(first), device)
+        first_cat = torch.cat(first)
+        second_cat = torch.cat(second)
+        first_tokens = async_h2d_tensor(first_cat, device)
         first_cu = async_h2d(first_acc, dtype=torch.int32, device=device)
-        second_tokens = async_h2d_tensor(torch.cat(second), device)
+        second_tokens = async_h2d_tensor(second_cat, device)
         second_cu = async_h2d(second_acc, dtype=torch.int32, device=device)
+        if split_cut is None:
+            split_perm_cut = int(first_cat.numel())
+            order_cpu = torch.cat((first_cat, second_cat)).to(torch.int32)
+            inv_order_cpu = torch.empty_like(order_cpu)
+            inv_order_cpu[order_cpu.long()] = torch.arange(
+                order_cpu.numel(), dtype=torch.int32
+            )
+            split_token_order = async_h2d_tensor(order_cpu, device)
+            split_inv_token_order = async_h2d_tensor(inv_order_cpu, device)
     split_rows = list(split)
     pre_src, pre_dst = slots(pre)
     post_src, post_dst = slots(post)
@@ -470,7 +499,10 @@ def build_gdp_track_plan(
         second_cu_seqlens=second_cu,
         first_cu_seqlens_cpu=first_cu_cpu,
         second_cu_seqlens_cpu=second_cu_cpu,
-        split_cut=split[0] if len(extend_lens) == 1 and 0 in split else None,
+        split_cut=split_cut,
+        split_token_order=split_token_order,
+        split_inv_token_order=split_inv_token_order,
+        split_perm_cut=split_perm_cut,
     )
 
 
@@ -497,10 +529,112 @@ class GDPAttnBackend(MambaAttnBackendBase):
         self._arena_zero_seed_enabled = _arena_zero_seed_enabled()
         self._fused_conv_split_enabled = _fused_conv_split_enabled()
         self._verify_vsplit_enabled = _verify_vsplit_enabled()
+        self._verify_replay_fold_enabled = (
+            _verify_replay_fold_enabled()
+            and self._fused_conv_split_enabled
+            and not self.is_draft_worker
+        )
         self._use_cpu_cu_seqlens = _cpu_cu_seqlens_enabled()
         self._use_fused_prefill_prep = (
             self.prefill_backend == "cake" and _fused_prefill_prep_enabled()
         )
+        self._replay_k: Optional[torch.Tensor] = None
+        self._replay_v: Optional[torch.Tensor] = None
+        self._replay_a: Optional[torch.Tensor] = None
+        self._replay_b: Optional[torch.Tensor] = None
+        self._replay_max_draft_tokens: int = 0
+        self._replay_layer_params: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._replay_a_log: Optional[torch.Tensor] = None
+        self._replay_dt_bias: Optional[torch.Tensor] = None
+        self._init_verify_replay_buffers(model_runner)
+
+    def _init_verify_replay_buffers(self, model_runner: ModelRunner) -> None:
+        if not self._verify_replay_fold_enabled:
+            return
+        cache = self.state_pool.mamba_cache
+        icw = getattr(cache, "intermediate_conv_window", None)
+        temporal = getattr(cache, "temporal", None)
+        if not icw or temporal is None or temporal.ndim != 5 or not temporal.is_cuda:
+            return
+        num_layers, _, num_heads, head_v_dim, head_k_dim = temporal.shape
+        num_scratch_rows = icw[0].shape[1]
+        max_draft_tokens = icw[0].shape[2]
+        if (
+            num_layers <= 0
+            or num_scratch_rows <= 0
+            or max_draft_tokens <= 1
+            or head_k_dim not in (64, 128)
+            or head_v_dim % 16 != 0
+        ):
+            return
+        dev = temporal.device
+        act_dtype = model_runner.dtype
+        n_hh = self.num_householder
+        self._replay_k = torch.empty(
+            (num_layers, num_scratch_rows, max_draft_tokens, n_hh, num_heads, head_k_dim),
+            dtype=act_dtype,
+            device=dev,
+        )
+        self._replay_v = torch.empty(
+            (num_layers, num_scratch_rows, max_draft_tokens, n_hh, num_heads, head_v_dim),
+            dtype=act_dtype,
+            device=dev,
+        )
+        self._replay_a = torch.empty(
+            (num_layers, num_scratch_rows, max_draft_tokens, num_heads),
+            dtype=act_dtype,
+            device=dev,
+        )
+        self._replay_b = torch.empty(
+            (num_layers, num_scratch_rows, max_draft_tokens, n_hh, num_heads),
+            dtype=act_dtype,
+            device=dev,
+        )
+        self._replay_max_draft_tokens = max_draft_tokens
+
+    def commit_verify_replay_fold(
+        self,
+        *,
+        ssm_states: torch.Tensor,
+        state_indices: torch.Tensor,
+        src_indices: torch.Tensor,
+        last_correct_step_indices: torch.Tensor,
+        mamba_track_indices: Optional[torch.Tensor],
+        mamba_steps_to_track: Optional[torch.Tensor],
+    ) -> bool:
+        if self._replay_k is None:
+            return False
+        num_layers = ssm_states.shape[0]
+        if len(self._replay_layer_params) != num_layers:
+            return False
+        if self._replay_a_log is None or self._replay_dt_bias is None:
+            self._replay_a_log = torch.stack(
+                [self._replay_layer_params[i][0].float() for i in range(num_layers)],
+                dim=0,
+            ).contiguous()
+            self._replay_dt_bias = torch.stack(
+                [self._replay_layer_params[i][1].float() for i in range(num_layers)],
+                dim=0,
+            ).contiguous()
+        from sglang.kernels.ops.attention.gdp_verify_replay import (
+            commit_gdp_replay_fold_all_layers,
+        )
+
+        commit_gdp_replay_fold_all_layers(
+            ssm_states=ssm_states,
+            replay_k=self._replay_k,
+            replay_v=self._replay_v,
+            replay_a=self._replay_a,
+            replay_b=self._replay_b,
+            a_log=self._replay_a_log,
+            dt_bias=self._replay_dt_bias,
+            state_indices=state_indices,
+            src_indices=src_indices,
+            last_correct_step_indices=last_correct_step_indices,
+            mamba_track_indices=mamba_track_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+        )
+        return True
 
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
@@ -614,7 +748,16 @@ class GDPAttnBackend(MambaAttnBackendBase):
         b: torch.Tensor,
         **kwargs,
     ) -> torch.Tensor:
+        g_clamp_value = (
+            getattr(layer, "g_clamp_value", None)
+            if getattr(layer, "_prefill_needs_decay_clamp", False)
+            else None
+        )
         if forward_batch.forward_mode.is_target_verify():
+            if g_clamp_value is not None:
+                bound = torch.expm1(g_clamp_value * torch.exp(-layer.A_log))
+                upper = torch.log(bound.clamp_min(torch.finfo(torch.float32).tiny))
+                a = torch.minimum(a.float(), upper - layer.dt_bias).to(a.dtype)
             return self._forward_target_verify(
                 layer, forward_batch, mixed_qkv, a, b
             ).unsqueeze(0)
@@ -635,35 +778,91 @@ class GDPAttnBackend(MambaAttnBackendBase):
                 # T == 0: no extend token precedes the snapshot, so the window is
                 # the incoming one, read before causal_conv1d_fn updates it.
                 conv_states[plan.pre_dst] = conv_states[plan.pre_src]
-        mixed = causal_conv1d_fn(
-            mixed_qkv.transpose(0, 1),
-            layer.conv_weights,
-            layer.bias,
-            activation=layer.activation,
-            conv_states=conv_states,
-            has_initial_state=forward_batch.extend_prefix_lens > 0,
-            cache_indices=cache_indices,
-            query_start_loc=query_start_loc,
-            seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
-        ).transpose(0, 1)[: mixed_qkv.shape[0]]
-        if self._use_fused_prefill_prep and mixed.is_cuda:
+        inputs_prepermuted = False
+        has_init = forward_batch.extend_prefix_lens > 0
+        if self._use_fused_prefill_prep and mixed_qkv.is_cuda:
             from sglang.kernels.ops.attention.gdp_prefill_prep import (
+                can_use_gdp_conv_prefill_sm90,
+                gdp_conv1d_unpack_l2norm_prefill_sm90,
                 gdp_gates_triton,
                 gdp_unpack_and_l2norm_triton,
             )
 
-            query, key, value = gdp_unpack_and_l2norm_triton(
-                mixed, **self._layer_dims(layer)
+            dims = self._layer_dims(layer)
+            token_order = (
+                plan.split_token_order
+                if plan is not None and plan.split_token_order is not None
+                else None
             )
+            inv_token_order = (
+                plan.split_inv_token_order
+                if plan is not None and plan.split_inv_token_order is not None
+                else None
+            )
+            if can_use_gdp_conv_prefill_sm90(
+                x=mixed_qkv,
+                weight=layer.conv_weights,
+                bias=layer.bias,
+                activation=layer.activation,
+                conv_states=conv_states,
+                cache_indices=cache_indices,
+                seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+                **dims,
+            ):
+                query, key, value = gdp_conv1d_unpack_l2norm_prefill_sm90(
+                    x=mixed_qkv,
+                    weight=layer.conv_weights,
+                    bias=layer.bias,
+                    conv_states=conv_states,
+                    has_initial_state=has_init,
+                    cache_indices=cache_indices,
+                    query_start_loc=query_start_loc,
+                    seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+                    inv_token_order=inv_token_order,
+                    **dims,
+                )
+            else:
+                mixed = causal_conv1d_fn(
+                    mixed_qkv.transpose(0, 1),
+                    layer.conv_weights,
+                    layer.bias,
+                    activation=layer.activation,
+                    conv_states=conv_states,
+                    has_initial_state=has_init,
+                    cache_indices=cache_indices,
+                    query_start_loc=query_start_loc,
+                    seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+                ).transpose(0, 1)[: mixed_qkv.shape[0]]
+                query, key, value = gdp_unpack_and_l2norm_triton(
+                    mixed, **dims, token_order=token_order
+                )
             alpha, beta = gdp_gates_triton(
                 A_log=layer.A_log,
                 dt_bias=layer.dt_bias,
                 a=a,
                 b=b,
                 num_householder=self.num_householder,
+                token_order=token_order,
+                g_clamp_value=g_clamp_value,
             )
             use_qk_l2norm_in_kernel = False
+            inputs_prepermuted = token_order is not None
         else:
+            mixed = causal_conv1d_fn(
+                mixed_qkv.transpose(0, 1),
+                layer.conv_weights,
+                layer.bias,
+                activation=layer.activation,
+                conv_states=conv_states,
+                has_initial_state=has_init,
+                cache_indices=cache_indices,
+                query_start_loc=query_start_loc,
+                seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+            ).transpose(0, 1)[: mixed_qkv.shape[0]]
+            if g_clamp_value is not None:
+                bound = torch.expm1(g_clamp_value * torch.exp(-layer.A_log))
+                upper = torch.log(bound.clamp_min(torch.finfo(torch.float32).tiny))
+                a = torch.minimum(a.float(), upper - layer.dt_bias).to(a.dtype)
             query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
             alpha, beta = gdp_gates(
                 A_log=layer.A_log,
@@ -699,6 +898,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
                 cache_indices,
                 plan,
                 use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                inputs_prepermuted=inputs_prepermuted,
             )
         if plan is not None and plan.post_src is not None:
             ssm_states[plan.post_dst] = ssm_states[plan.post_src]
@@ -792,6 +992,70 @@ class GDPAttnBackend(MambaAttnBackendBase):
                 cache_indices[:batch] >= 0,
                 self.req_to_token_pool.size,
             )
+        if (
+            self._replay_k is not None
+            and num_draft_tokens > 1
+            and num_draft_tokens <= self._replay_max_draft_tokens
+            and mixed_qkv.dtype == self._replay_k.dtype
+            and a.dtype == self._replay_a.dtype
+            and b.dtype == self._replay_b.dtype
+        ):
+            from sglang.kernels.ops.attention.gdp_conv_split import (
+                can_use_gdp_conv_split,
+                causal_conv1d_update_gdp_split,
+            )
+
+            if can_use_gdp_conv_split(
+                mixed_qkv,
+                layer.conv_weights,
+                layer.bias,
+                layer.activation,
+                layer_cache.intermediate_conv_window[0],
+            ):
+                from sglang.kernels.ops.attention.gdp_verify_replay import (
+                    gdp_verify_readonly_triton,
+                )
+
+                view_layer_id = self.state_layer(layer.layer_id).view_layer_id
+                self._replay_layer_params[view_layer_id] = (
+                    layer.A_log,
+                    layer.dt_bias,
+                )
+                dims = self._layer_dims(layer)
+                rk_layer = self._replay_k[view_layer_id]
+                rv_layer = self._replay_v[view_layer_id]
+                query, _, _ = causal_conv1d_update_gdp_split(
+                    mixed_qkv,
+                    layer_cache.conv[0],
+                    layer.conv_weights,
+                    conv_state_indices=cache_indices[:batch],
+                    intermediate_conv_window=layer_cache.intermediate_conv_window[0],
+                    intermediate_state_indices=scratch_rows[:batch],
+                    batch=batch,
+                    num_draft_tokens=num_draft_tokens,
+                    replay_v_layer=rv_layer,
+                    replay_k_layer=rk_layer,
+                    **dims,
+                )
+                num_heads = dims["num_heads"]
+                head_k_dim = dims["head_k_dim"]
+                head_v_dim = dims["head_v_dim"]
+                n_hh = dims["num_householder"]
+                out = gdp_verify_readonly_triton(
+                    q=query.view(batch, num_draft_tokens, num_heads, head_k_dim),
+                    replay_k_layer=rk_layer,
+                    replay_v_layer=rv_layer,
+                    a=a.view(batch, num_draft_tokens, num_heads),
+                    b=b.view(batch, num_draft_tokens, n_hh, num_heads),
+                    replay_a_layer=self._replay_a[view_layer_id],
+                    replay_b_layer=self._replay_b[view_layer_id],
+                    a_log=layer.A_log,
+                    dt_bias=layer.dt_bias,
+                    ssm_states=layer_cache.temporal,
+                    initial_state_indices=cache_indices[:batch],
+                    inter_state_indices=scratch_rows[:batch],
+                )
+                return out.view(mixed_qkv.shape[0], num_heads, head_v_dim)
         arena_indices = self._arena_verify_indices(
             layer.layer_id,
             cache_indices,
@@ -882,6 +1146,36 @@ class GDPAttnBackend(MambaAttnBackendBase):
         cu_seqlens_cpu: Optional[torch.Tensor] = None,
         use_qk_l2norm_in_kernel: bool = True,
     ) -> torch.Tensor:
+        if (
+            self._use_fused_prefill_prep
+            and bool(get_platform().is_sm90)
+            and not batch_invariant_or_deterministic()
+        ):
+            from sglang.kernels.ops.attention.gdp_prefill_sm90 import (
+                can_use_sm90_gdp_prefill,
+                gdp_prefill_sm90_fla,
+            )
+
+            if can_use_sm90_gdp_prefill(
+                query=query,
+                key=key,
+                value=value,
+                alpha=alpha,
+                beta=beta,
+                ssm_states=ssm_states,
+                cu_seqlens_cpu=cu_seqlens_cpu,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            ):
+                return gdp_prefill_sm90_fla(
+                    query=query,
+                    key=key,
+                    value=value,
+                    alpha=alpha,
+                    beta=beta,
+                    ssm_states=ssm_states,
+                    cache_indices=cache_indices,
+                    cu_seqlens_cpu=cu_seqlens_cpu,
+                )
         return gdp_prefill_flashinfer(
             query=query,
             key=key,
@@ -908,6 +1202,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
         plan,
         *,
         use_qk_l2norm_in_kernel: bool = True,
+        inputs_prepermuted: bool = False,
     ) -> torch.Tensor:
         beta = beta.view(query.shape[0], self.num_householder, -1)
         use_cpu = self._use_cpu_cu_seqlens and not (
@@ -915,8 +1210,14 @@ class GDPAttnBackend(MambaAttnBackendBase):
         )
         first_cu_cpu = plan.first_cu_seqlens_cpu if use_cpu else None
         second_cu_cpu = plan.second_cu_seqlens_cpu if use_cpu else None
-        if plan.split_cut is not None:
-            cut = plan.split_cut
+        if plan.split_cut is not None or (
+            inputs_prepermuted and plan.split_perm_cut is not None
+        ):
+            cut = (
+                plan.split_cut
+                if plan.split_cut is not None
+                else plan.split_perm_cut
+            )
             first = self._prefill(
                 query[:cut],
                 key[:cut],
@@ -942,7 +1243,15 @@ class GDPAttnBackend(MambaAttnBackendBase):
                 cu_seqlens_cpu=second_cu_cpu,
                 use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
             )
-            return torch.cat((first, second))
+            if plan.split_cut is not None:
+                return torch.cat((first, second))
+            from sglang.kernels.ops.attention.gdp_prefill_prep import (
+                gdp_scatter_split_output_triton,
+            )
+
+            return gdp_scatter_split_output_triton(
+                first, second, plan.split_token_order
+            )
 
         def run(tokens, slots, cu_seqlens, cu_seqlens_cpu):
             return self._prefill(

@@ -2948,6 +2948,7 @@ class Envs:
     SGLANG_OPT_SM90_MXFP4_W4A16_PREFILL = EnvBool(True)
     SGLANG_OPT_SPARSE_MQA_DRAFT_EXTEND_CG = EnvBool(True)
     SGLANG_OPT_SPARSE_MQA_FAST_TOPK = EnvBool(True)
+    SGLANG_OPT_SPARSE_MQA_PREFILL_CONTIGUOUS = EnvBool(True)
     SGLANG_OPT_SPARSE_MQA_FUSED_STORE = EnvBool(True)
     SGLANG_OPT_SPARSE_MQA_FUSED_INDEXER = EnvBool(True)
     SGLANG_OPT_NEMOTRON_SHORTCUT_TINY_GEMM = EnvBool(True)
@@ -2962,9 +2963,22 @@ class Envs:
     SGLANG_OPT_GDP_FUSED_IN_PROJ_SPLIT = EnvBool(True)
     SGLANG_OPT_GDP_FUSED_CONV_SPLIT = EnvBool(True)
     SGLANG_OPT_GDP_VERIFY_VSPLIT = EnvBool(True)
+    SGLANG_OPT_GDP_VERIFY_REPLAY_FOLD = EnvBool(True)
+    SGLANG_OPT_GDP_VERIFY_CUDA = EnvBool(True)
+    SGLANG_OPT_GDP_VERIFY_WY_TC = EnvBool(False)
+    SGLANG_OPT_NEMOTRON_SHORTCUT_SP_PREFILL = EnvBool(False)
+    SGLANG_OPT_NEMOTRON_SHORTCUT_CROSS_LAYER_WR = EnvBool(False)
     SGLANG_OPT_FP32_MULTIMEM_ALLGATHER = EnvBool(True)
     SGLANG_OPT_SM90_SOFTMAX_JIT = EnvBool(True)
     SGLANG_OPT_MISTRAL5_BREAKABLE_PREFILL_CG = EnvBool(True)
+    # Exact Mode-A SM90 W8A16 GEMM for native MXFP8 trunk linears (M <= 16, bit-exact weights).
+    SGLANG_OPT_MISTRAL5_SM90_MXFP8_W8A16 = EnvBool(True)
+    # Opt-in Mode-B Block-FP8 W8A8 DeepGEMM conversion for MXFP8 trunk linears.
+    SGLANG_OPT_MISTRAL5_SM90_MXFP8_BLOCK_FP8 = EnvBool(False)
+    # Emit a prompt-end Mamba checkpoint under hybrid-cache-checkpoints-level 2
+    # on unified prefill+decode servers (cap=2 per path) to preserve Turn-1
+    # multi-turn prefix cache hits without level-3 per-chunk memory overhead.
+    SGLANG_OPT_MAMBA_PROMPT_END_CHECKPOINT = EnvBool(True)
 
     # ===================================================================
     # Symmetric memory

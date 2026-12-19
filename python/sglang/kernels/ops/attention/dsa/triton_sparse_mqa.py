@@ -100,12 +100,12 @@ def _compute_bf16_tile(
         mask_kv = mask_n & (indices >= 0) & (indices < seq_kv)
         row_offs = indices.to(tl.int64) * stride_kv_token
 
-        k = tl.load(
-            kv_ptr + row_offs[None, :] + offs_d[:, None],
-            mask=mask_kv[None, :],
+        k_t = tl.load(
+            kv_ptr + row_offs[:, None] + offs_d[None, :],
+            mask=mask_kv[:, None],
             other=0.0,
         )
-        qk = tl.dot(q, k) * sm_scale_log2
+        qk = tl.dot(q, tl.trans(k_t)) * sm_scale_log2
         p, re_scale, e_max, e_sum = _online_softmax_update(
             qk, mask_h, mask_kv, e_max, e_sum
         )
@@ -182,19 +182,20 @@ def _compute_fp8_tile(
             (scale_base + 12).to(tl.pointer_type(tl.float32)), mask=mask_kv, other=0.0
         )
 
-        k0 = tl.load(
-            kv_fp8_ptr + row_offs[None, :] + offs_g[:, None],
-            mask=mask_kv[None, :],
+        k0_t = tl.load(
+            kv_fp8_ptr + row_offs[:, None] + offs_g[None, :],
+            mask=mask_kv[:, None],
             other=0.0,
         ).to(q0.dtype)
-        k1 = tl.load(
-            kv_fp8_ptr + row_offs[None, :] + (GROUP_SIZE + offs_g)[:, None],
-            mask=mask_kv[None, :],
+        k1_t = tl.load(
+            kv_fp8_ptr + row_offs[:, None] + (GROUP_SIZE + offs_g)[None, :],
+            mask=mask_kv[:, None],
             other=0.0,
         ).to(q0.dtype)
-        qk = (tl.dot(q0, k0) * sk0[None, :] + tl.dot(q1, k1) * sk1[None, :]) * (
-            sm_scale_log2
-        )
+        qk = (
+            tl.dot(q0, tl.trans(k0_t)) * sk0[None, :]
+            + tl.dot(q1, tl.trans(k1_t)) * sk1[None, :]
+        ) * (sm_scale_log2)
         p, re_scale, e_max, e_sum = _online_softmax_update(
             qk, mask_h, mask_kv, e_max, e_sum
         )
@@ -887,7 +888,7 @@ def _run_sparse_mqa(
                 HAS_TOPK_LENGTH=has_topk_length,
                 LOGE2_VAL=LOGE2,
                 num_warps=num_warps,
-                num_stages=2,
+                num_stages=3,
             )
         return out, max_logits, lse
 
@@ -1093,5 +1094,358 @@ def triton_sparse_mqa_fp8_gather_bf16(
         out.stride(0),
         GROUP_SIZE=_GROUP_SIZE,
         num_warps=2,
+    )
+    return out
+
+
+_UNION_GROUP_SIZE = 16
+_UNION_MAX_SEQ_KV = 114_688
+_UNION_DEDUP_MOD = None
+_UNION_WGMMA_MOD = None
+_UNION_SCRATCH_CACHE: dict[torch.device, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _jit_sm90_sparse_mqa_union_wgmma():
+    global _UNION_WGMMA_MOD
+    if _UNION_WGMMA_MOD is None:
+        from sglang.kernels.jit.utils import load_jit
+
+        _UNION_WGMMA_MOD = load_jit(
+            "sm90_sparse_mqa_union_wgmma",
+            cuda_files=["attention/sm90_sparse_mqa_union_wgmma.cuh"],
+            cuda_wrappers=[
+                (
+                    "run_union_wgmma",
+                    "sglang::sm90_sparse_mqa_wgmma::run_union_wgmma",
+                ),
+            ],
+        )
+    return _UNION_WGMMA_MOD
+
+
+def _jit_sm90_sparse_mqa_union_dedup():
+    global _UNION_DEDUP_MOD
+    if _UNION_DEDUP_MOD is None:
+        from sglang.kernels.jit.utils import load_jit
+
+        _UNION_DEDUP_MOD = load_jit(
+            "sm90_sparse_mqa_union_dedup",
+            cuda_files=["attention/sm90_sparse_mqa_union_dedup.cuh"],
+            cuda_wrappers=[
+                (
+                    "run_union_bitmap_g16",
+                    "sglang::sm90_sparse_mqa_union::run_union_bitmap_g16",
+                ),
+            ],
+        )
+    return _UNION_DEDUP_MOD
+
+
+def _get_union_scratch(
+    device: torch.device, ng: int, u_stride: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    need = ng * u_stride
+    cached = _UNION_SCRATCH_CACHE.get(device)
+    if cached is not None and cached[0].numel() >= need and cached[2].numel() >= ng:
+        return (
+            cached[0][:need].view(ng, u_stride),
+            cached[1][:need].view(ng, u_stride),
+            cached[2][:ng],
+        )
+    alloc_elems = max(need, 512 * 32768)
+    alloc_ng = max(ng, 1024)
+    uidx_buf = torch.empty((alloc_elems,), dtype=torch.int32, device=device)
+    ubits_buf = torch.empty((alloc_elems,), dtype=torch.int32, device=device)
+    ulen_buf = torch.empty((alloc_ng,), dtype=torch.int32, device=device)
+    _UNION_SCRATCH_CACHE[device] = (uidx_buf, ubits_buf, ulen_buf)
+    return (
+        uidx_buf[:need].view(ng, u_stride),
+        ubits_buf[:need].view(ng, u_stride),
+        ulen_buf[:ng],
+    )
+
+
+@triton.jit(do_not_specialize=["sm_scale_log2"])
+def _sparse_mqa_union_bf16_kernel(
+    q_ptr,
+    kv_ptr,
+    gtok_start_ptr,
+    gtok_cnt_ptr,
+    uidx_ptr,
+    ubits_ptr,
+    ulen_ptr,
+    o_ptr,
+    sm_scale_log2,
+    stride_q_tok,
+    stride_q_h,
+    stride_kv_tok,
+    stride_o_tok,
+    stride_o_h,
+    u_stride: tl.int64,
+    H_BLK: tl.constexpr,
+    G: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+) -> None:
+    g = tl.program_id(0).to(tl.int64)
+    h_blk = tl.program_id(1).to(tl.int64)
+    t0 = tl.load(gtok_start_ptr + g).to(tl.int64)
+    n_q = tl.load(gtok_cnt_ptr + g).to(tl.int64)
+    GH: tl.constexpr = G * H_BLK
+    r = tl.arange(0, GH)
+    tok_in_g = r // H_BLK
+    valid_tok = tok_in_g < n_q
+    tok = t0 + tok_in_g
+    h_of_row = h_blk * H_BLK + (r % H_BLK)
+    offs_d = tl.arange(0, HEAD_DIM)
+
+    q_base = (
+        q_ptr
+        + tl.where(valid_tok, tok, 0)[:, None] * stride_q_tok
+        + h_of_row[:, None] * stride_q_h
+        + offs_d[None, :]
+    )
+    q = tl.load(q_base, mask=valid_tok[:, None], other=0.0)
+
+    e_max = tl.full([GH], -float("inf"), dtype=tl.float32)
+    e_sum = tl.zeros([GH], dtype=tl.float32)
+    acc = tl.zeros([GH, HEAD_DIM], dtype=tl.float32)
+
+    u_len = tl.load(ulen_ptr + g)
+    ub = g * u_stride
+    offs_n = tl.arange(0, BLOCK_N)
+    tok_bit = (1 << tok_in_g).to(tl.int32)
+    for k0 in tl.range(0, u_len, BLOCK_N):
+        inb = (k0 + offs_n) < u_len
+        uidx = tl.load(uidx_ptr + ub + k0 + offs_n, mask=inb, other=-1)
+        bits = tl.load(ubits_ptr + ub + k0 + offs_n, mask=inb, other=0)
+        valid = inb & (uidx >= 0)
+        row_offs = tl.where(valid, uidx, 0).to(tl.int64) * stride_kv_tok
+
+        k_t = tl.load(
+            kv_ptr + row_offs[:, None] + offs_d[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        )
+        qk = tl.dot(q, tl.trans(k_t)) * sm_scale_log2
+        sel = (((bits[None, :] & tok_bit[:, None]) != 0) & valid[None, :]) & valid_tok[
+            :, None
+        ]
+        qk = tl.where(sel, qk, -float("inf"))
+
+        m_new = tl.maximum(e_max, tl.max(qk, axis=1))
+        m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)
+        re_scale = tl.exp2(e_max - m_safe)
+        p = tl.exp2(qk - m_safe[:, None])
+        e_sum = e_sum * re_scale + tl.sum(p, axis=1)
+
+        v = tl.load(
+            kv_ptr + row_offs[:, None] + (HEAD_DIM + offs_d)[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        )
+        acc = acc * re_scale[:, None] + tl.dot(p.to(q.dtype), v)
+        e_max = m_new
+
+    l_safe = tl.where(e_sum == 0.0, 1.0, e_sum)
+    acc = acc / l_safe[:, None]
+    o_base = (
+        o_ptr
+        + tl.where(valid_tok, tok, 0)[:, None] * stride_o_tok
+        + h_of_row[:, None] * stride_o_h
+        + offs_d[None, :]
+    )
+    tl.store(o_base, acc.to(o_ptr.dtype.element_ty), mask=valid_tok[:, None])
+
+
+def build_sparse_mqa_union_groups(
+    extend_lens_cpu: list[int],
+    seq_lens_cpu: list[int],
+    device: torch.device,
+) -> tuple[
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int] | None,
+    list[tuple[int, int]],
+]:
+    """Partition prefill requests into per-request G=16 union groups (zero
+    cross-request straddling) for requests with ``seq_len <= 114,688``, and
+    return fallback token ranges ``(start, end)`` for any request exceeding it."""
+    from sglang.srt.utils.device import async_h2d
+
+    g_tok_start: list[int] = []
+    g_tok_cnt: list[int] = []
+    g_kv_start: list[int] = []
+    g_kv_len: list[int] = []
+    fallback_ranges: list[tuple[int, int]] = []
+    max_kv_span = 0
+
+    tok_off = 0
+    kv_off = 0
+    for ext_l, seq_l in zip(extend_lens_cpu, seq_lens_cpu):
+        if ext_l <= 0:
+            kv_off += seq_l
+            continue
+        if 0 < seq_l <= _UNION_MAX_SEQ_KV and ext_l >= 16:
+            if seq_l > max_kv_span:
+                max_kv_span = seq_l
+            pos = 0
+            while pos < ext_l:
+                cnt = min(_UNION_GROUP_SIZE, ext_l - pos)
+                g_tok_start.append(tok_off + pos)
+                g_tok_cnt.append(cnt)
+                g_kv_start.append(kv_off)
+                g_kv_len.append(seq_l)
+                pos += cnt
+        else:
+            fallback_ranges.append((tok_off, tok_off + ext_l))
+        tok_off += ext_l
+        kv_off += seq_l
+
+    if not g_tok_start:
+        return None, fallback_ranges
+
+    packed = async_h2d(
+        g_tok_start + g_tok_cnt + g_kv_start + g_kv_len,
+        dtype=torch.int32,
+        device=device,
+    )
+    ng = len(g_tok_start)
+    return (
+        packed[0:ng].contiguous(),
+        packed[ng : 2 * ng].contiguous(),
+        packed[2 * ng : 3 * ng].contiguous(),
+        packed[3 * ng : 4 * ng].contiguous(),
+        max_kv_span,
+    ), fallback_ranges
+
+
+def can_use_sparse_mqa_union_prefill(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    allow_large_total_kv: bool = False,
+) -> bool:
+    if (
+        not q.is_cuda
+        or q.dtype != torch.bfloat16
+        or kv.dtype != torch.bfloat16
+        or q.ndim != 3
+        or kv.ndim != 3
+        or kv.shape[1] != 1
+        or kv.shape[2] != 2 * _HEAD_DIM
+        or q.shape[2] != _HEAD_DIM
+    ):
+        return False
+    num_tokens, h_q, _ = q.shape
+    seq_kv = kv.shape[0]
+    if num_tokens < 64 or h_q % 8 != 0 or seq_kv <= 0:
+        return False
+    if not allow_large_total_kv and seq_kv > _UNION_MAX_SEQ_KV:
+        return False
+    idx_k = indices.shape[-1]
+    if idx_k <= 0:
+        return False
+    return True
+
+
+def triton_sparse_mqa_union_bf16_fwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    topk_length: torch.Tensor | None,
+    out: torch.Tensor,
+    *,
+    group_plan: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]
+    | None = None,
+) -> torch.Tensor:
+    """SM90 grouped-union Sparse-MQA prefill (G=16) over BF16 `[K | V]` workspace."""
+    num_tokens, h_q, _ = q.shape
+    seq_kv = kv.shape[0]
+    idx_2d = indices.squeeze(1) if indices.ndim == 3 else indices
+    if idx_2d.stride(-1) != 1:
+        idx_2d = idx_2d.contiguous()
+    index_topk = idx_2d.shape[1]
+
+    if group_plan is not None:
+        g_tok_start, g_tok_cnt, g_kv_start, g_kv_len, max_kv_span = group_plan
+        ng = int(g_tok_start.shape[0])
+    else:
+        ng = (num_tokens + _UNION_GROUP_SIZE - 1) // _UNION_GROUP_SIZE
+        max_kv_span = seq_kv
+        g_tok_start = (
+            torch.arange(ng, dtype=torch.int32, device=q.device) * _UNION_GROUP_SIZE
+        )
+        g_tok_cnt = (num_tokens - g_tok_start).clamp(max=_UNION_GROUP_SIZE).to(
+            torch.int32
+        )
+        g_kv_start = torch.zeros((ng,), dtype=torch.int32, device=q.device)
+        g_kv_len = torch.full((ng,), seq_kv, dtype=torch.int32, device=q.device)
+
+    u_stride = min(max_kv_span, _UNION_GROUP_SIZE * index_topk)
+    uidx, ubits, ulen = _get_union_scratch(q.device, ng, u_stride)
+
+    has_topk = topk_length is not None
+    tl_arg = topk_length.contiguous() if has_topk else ulen
+    mod = _jit_sm90_sparse_mqa_union_dedup()
+    mod.run_union_bitmap_g16(
+        idx_2d,
+        tl_arg,
+        g_tok_start,
+        g_tok_cnt,
+        g_kv_start,
+        g_kv_len,
+        uidx,
+        ubits,
+        ulen,
+        int(max_kv_span),
+        has_topk,
+    )
+
+    kv_2d = kv.squeeze(1)
+    if (
+        q.stride(-1) == 1
+        and kv_2d.stride(-1) == 1
+        and out.stride(-1) == 1
+        and (q.stride(0) & 7) == 0
+        and (q.stride(1) & 7) == 0
+        and (kv_2d.stride(0) & 7) == 0
+        and (out.stride(0) & 7) == 0
+        and (out.stride(1) & 7) == 0
+    ):
+        _jit_sm90_sparse_mqa_union_wgmma().run_union_wgmma(
+            q,
+            kv_2d,
+            g_tok_start,
+            g_tok_cnt,
+            uidx,
+            ubits,
+            ulen,
+            out,
+            sm_scale * LOG2E,
+        )
+        return out
+    _sparse_mqa_union_bf16_kernel[(ng, h_q // 8)](
+        q,
+        kv_2d,
+        g_tok_start,
+        g_tok_cnt,
+        uidx,
+        ubits,
+        ulen,
+        out,
+        sm_scale * LOG2E,
+        q.stride(0),
+        q.stride(1),
+        kv_2d.stride(0),
+        out.stride(0),
+        out.stride(1),
+        u_stride,
+        H_BLK=8,
+        G=_UNION_GROUP_SIZE,
+        HEAD_DIM=_HEAD_DIM,
+        BLOCK_N=64,
+        num_warps=8,
+        num_stages=3,
     )
     return out

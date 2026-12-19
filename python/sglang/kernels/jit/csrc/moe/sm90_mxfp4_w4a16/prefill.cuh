@@ -40,10 +40,10 @@ namespace pf {
 
 constexpr int NL = kMaxLocalExperts, NE = NL, TOPK = kTopKSlots, WBLK = kWeightBlockBytes;
 constexpr int kUcntStride = NE + 32;  // last word: total routes of the 128-token unit
-constexpr int NSLOT = 4, WOFF = 32768, SOFF = 36864, SLOTB = 38912;
-constexpr int R2MAX = 96, WOFF_R = 16384, SOFF_R1 = 24576, SOFF_R2 = 32768;
+constexpr int NSLOT = 4, WOFF = 32768, SOFF = 36864, SLOTB = 37888;
+constexpr int R2MAX = 128, WOFF_R = 16384, SOFF_R1 = 24576, SOFF_R2 = 32768;
 constexpr bool kPlanInGlobal = (NE > 128);
-constexpr int MAXLAG = (NE <= 128) ? 32 : 12;
+constexpr int MAXLAG = (NE <= 128) ? 32 : 64;
 constexpr int MAXSEG = 2 * (NE + 1 + MAXLAG);
 
 // Counter words (all < C_WORDS are zeroed by the last CTA on exit).
@@ -82,13 +82,23 @@ struct Shape {
   static constexpr int kItems1 = kInter / 128, kItems2 = kHidden / 128;  // 128-row blocks (even)
   static constexpr int kNrb1 = kInter / 256, kNrb2 = kHidden / 256;      // 256-row blocks
   static constexpr int kNkc1 = kHidden / 256, kNkc2 = kInter / 256;      // 256-wide K chunks
-  // 2-CTA cluster requires an even number of items per tile. When kNrb is odd (e.g. H=768 -> 3,
-  // I=1792 -> 7), RG2 (256-row items) would produce an odd count, so disable RG2 for that GEMM.
+  // 2-CTA cluster requires an even number of items per tile. When kNrb is odd
+  // and >= 3 (e.g. Nano H=768 -> 3, Flash TP4-EP1 I=1792 -> 7), emit
+  // (kNrb - 1) RG2 items paired as 2-CTA clusters plus 2 RG1 items for the final
+  // 256-col block (total = kNrb + 1, even) so every cluster stays homogeneous.
   static constexpr bool kAllowRG2_1 = (kNrb1 % 2 == 0);
   static constexpr bool kAllowRG2_2 = (kNrb2 % 2 == 0);
-  static constexpr bool kAllowDP1 = kAllowRG2_1 && (kHidden % 512 == 0);
-  static constexpr bool kAllowDP2 = kAllowRG2_2 && (kInter % 512 == 0);
-  static constexpr bool kPow2 = (kItems1 & (kItems1 - 1)) == 0 && (kItems2 & (kItems2 - 1)) == 0;
+  static constexpr int kMixRG2_1 = (kNrb1 % 2 == 1 && kNrb1 >= 3) ? (kNrb1 - 1) : 0;
+  static constexpr int kMixRG2_2 = (kNrb2 % 2 == 1 && kNrb2 >= 3) ? (kNrb2 - 1) : 0;
+  static constexpr bool kHasRG2_1 = kAllowRG2_1 || (kMixRG2_1 > 0);
+  static constexpr bool kHasRG2_2 = kAllowRG2_2 || (kMixRG2_2 > 0);
+  static constexpr int kRG2Items1 = kAllowRG2_1 ? kNrb1 : (kMixRG2_1 > 0 ? kMixRG2_1 + 2 : kItems1);
+  static constexpr int kRG2Items2 = kAllowRG2_2 ? kNrb2 : (kMixRG2_2 > 0 ? kMixRG2_2 + 2 : kItems2);
+  static constexpr bool kAllowDP1 = kHasRG2_1 && (kHidden % 512 == 0);
+  static constexpr bool kAllowDP2 = kHasRG2_2 && (kInter % 512 == 0);
+  static constexpr bool kPow2 =
+      (kItems1 & (kItems1 - 1)) == 0 && (kItems2 & (kItems2 - 1)) == 0 &&
+      (kRG2Items1 & (kRG2Items1 - 1)) == 0 && (kRG2Items2 & (kRG2Items2 - 1)) == 0;
 };
 
 struct alignas(64) Tmap {
@@ -179,11 +189,17 @@ DEVI uint4 ld_na(const uint4* a) {
   return v;
 }
 DEVI float clamped_relu2_scalar(float x) {
+  if (x <= 0.f) return 0.f;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  float t;
+  asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(x * 0.0625f));
+  float c = 16.f * t;
+#else
   float c = 16.f * tanhf(x * 0.0625f);
+#endif
   u16 c_bf = f2bf(c);
   float cf = bf_lo((u32)c_bf);
-  float r = cf > 0.f ? cf : 0.f;
-  return r * r;
+  return cf * cf;
 }
 DEVI u32 ue8m0_pair_to_bf2(u32 p16) {
   return ((p16 & 0x00FFu) << 7) | ((p16 & 0xFF00u) << 15);
@@ -311,13 +327,16 @@ DEVI void decode(const uint4& w, int j, u32 R, u32 (&a)[4]) {
   a[3] = bmul2s<1>(o3, R);
 }
 
-DEVI int halves(const Plan& pl, int e) {
+template <bool kHasRG2, int kRG2Items, int kFullItems>
+DEVI int tile_items(const Plan& pl, int e) {
   const int q = pl.q[e], r = pl.r[e];
-  return r * (32 * (q + 1) <= R2MAX ? 1 : 2) + (pl.nt[e] - r) * (32 * q <= R2MAX ? 1 : 2);
+  const int p1 = (kHasRG2 && 32 * (q + 1) <= R2MAX) ? kRG2Items : kFullItems;
+  const int p0 = (kHasRG2 && 32 * q <= R2MAX) ? kRG2Items : kFullItems;
+  return r * p1 + (pl.nt[e] - r) * p0;
 }
 
 template <class S>
-DEVI void make_plan(const Params& p, Plan& pl, int lane, int u0_in) {
+DEVI void make_plan(const Params& p, Plan& pl, int lane, int u0_in, const int* pre_pos = nullptr) {
   const int npos = NE + 1 + p.lag;
   const int u0 = u0_in, nu = (p.M + 127) >> 7, budget = p.cap - kSlotSlack;
   int u1 = nu;
@@ -390,9 +409,13 @@ DEVI void make_plan(const Params& p, Plan& pl, int lane, int u0_in) {
     const int sh = shr(c, nt, u);
     const int off_w = wscan(32 * u - sh, lane), tb_w = wscan(nt, lane);
     int pos = 0;
-    for (int k = 0; k < NE; ++k) {
-      const int ck = pl.cnt[k];
-      pos += ck > c || (ck == c && k < e);
+    if (pre_pos != nullptr) {
+      pos = pre_pos[e];
+    } else {
+      for (int k = 0; k < NE; ++k) {
+        const int ck = pl.cnt[k];
+        pos += ck > c || (ck == c && k < e);
+      }
     }
     put(e, c, nt, u, base_off + off_w, base_tb + tb_w, pos, sh);
     base_off += shfl(off_w, 31);
@@ -410,11 +433,11 @@ DEVI void make_plan(const Params& p, Plan& pl, int lane, int u0_in) {
     int sz[2] = {0, 0}, ek[2] = {0, 0};
     if (i >= 1 && i - 1 < NE) {
       ek[0] = pl.ord[i - 1];
-      sz[0] = (S::kItems1 / 2) * (S::kAllowRG2_1 ? halves(pl, ek[0]) : 2 * (int)pl.nt[ek[0]]);
+      sz[0] = tile_items<S::kHasRG2_1, S::kRG2Items1, S::kItems1>(pl, ek[0]);
     }
     if (i >= 1 + p.lag && i - 1 - p.lag < NE) {
       ek[1] = pl.ord[i - 1 - p.lag];
-      sz[1] = (S::kItems2 / 2) * (S::kAllowRG2_2 ? halves(pl, ek[1]) : 2 * (int)pl.nt[ek[1]]);
+      sz[1] = tile_items<S::kHasRG2_2, S::kRG2Items2, S::kItems2>(pl, ek[1]);
     }
     const int own = sz[0] + sz[1];
     const int tot = wscan(own, lane);
@@ -437,7 +460,7 @@ DEVI void make_plan(const Params& p, Plan& pl, int lane, int u0_in) {
 
 DEVI void prefetch_chunk(const u8* b, int hf) {
   if (hf == 1)
-    prefetch_l2(b + 16384, 16384 + 4096);
+    prefetch_l2(b + 16384, 16384 + 2048);
   else
     prefetch_l2(b, WBLK);
 }
@@ -461,13 +484,13 @@ DEVI void load_item(
     int* queue,
     u32 mph,
     int& nxt) {
-  constexpr int WB = RG2 ? 8192 : 4096, SB = RG2 ? 4096 : 2048;
+  constexpr int WB = RG2 ? 8192 : 4096, SB = RG2 ? 2048 : 1024;
   constexpr int WO = RG2 ? WOFF_R : WOFF, SO = RG2 ? (KPS == 2 ? SOFF_R2 : SOFF_R1) : SOFF;
 #pragma unroll 4
   for (int kb = 0; kb < nkb; kb += KPS) {
     const int kk = kb & 3, blk = blk0 + (kb >> 2) * nrb;
     if (kk == 0 && kb < nkb - 4) prefetch_chunk(wb + (size_t)(blk + nrb) * WBLK, hf);
-    if (kb == nkb - 4 && crank == 0) {
+    if (kb == 0 && crank == 0) {
       nxt = atomicAdd(queue, 2);
       mbar_wait_cl(bars + B_ME, mph ^ 1);
       st_peer(bars + B_MBOX, 1, nxt);
@@ -485,7 +508,7 @@ DEVI void load_item(
     else
       tma_load_mc(st + crank * n * 64, tx, kb * 64, row0 + crank * (n >> 1), fb);
     tma_load4(st + WO, tw, kk, RG2 ? 0 : hf * 8, blk, fb);
-    if (!kk) bulk_g2s(st + SO, wb + (size_t)blk * WBLK + 32768 + (RG2 ? 0 : hf * 2048), SB, fb);
+    if (!kk) bulk_g2s(st + SO, wb + (size_t)blk * WBLK + 32768 + (RG2 ? 0 : hf * 1024), SB, fb);
     advance<NSLOT>(slot, ph);
   }
 }
@@ -559,10 +582,11 @@ DEVI void producer(const Params& p, u8* sm, const Plan& pl, u32 bars, int* iq, i
           const int e = pl.sege[seg] & 0x0FFF, li = w - pl.seg0[seg];
           kind = pl.sege[seg] >> 12;
           a = e;
-          const bool allow_r2 = (kind == K_G1) ? S::kAllowRG2_1 : S::kAllowRG2_2;
+          const bool has_r2 = (kind == K_G1) ? S::kHasRG2_1 : S::kHasRG2_2;
           const int q = pl.q[e], r = pl.r[e], s1 = kind == K_G1 ? S::kItems1 : S::kItems2;
-          const int p1 = (allow_r2 && 32 * (q + 1) <= R2MAX) ? s1 / 2 : s1;
-          const int p0 = (allow_r2 && 32 * q <= R2MAX) ? s1 / 2 : s1;
+          const int r2s = kind == K_G1 ? S::kRG2Items1 : S::kRG2Items2;
+          const int p1 = (has_r2 && 32 * (q + 1) <= R2MAX) ? r2s : s1;
+          const int p0 = (has_r2 && 32 * q <= R2MAX) ? r2s : s1;
           const int r1 = r * p1;
           int tl;
           if constexpr (S::kPow2) {
@@ -586,25 +610,46 @@ DEVI void producer(const Params& p, u8* sm, const Plan& pl, u32 bars, int* iq, i
       *qget() = K_CMB;
       qput();
     }
+    bool rg2 = false;
+    int col_off_256 = b;
+    int blk0 = 0, hf = 0;
+    if (kind >= 0 && kind <= K_G2) {
+      const bool allow_r2 = (kind == K_G1) ? S::kAllowRG2_1 : S::kAllowRG2_2;
+      const int mix_r2 = (kind == K_G1) ? S::kMixRG2_1 : S::kMixRG2_2;
+      const int nrb = kind ? S::kNrb2 : S::kNrb1, nkc = kind ? S::kNkc2 : S::kNkc1;
+      if (allow_r2 && n <= R2MAX) {
+        rg2 = true;
+        col_off_256 = b * 2;
+        blk0 = a * nkc * nrb + b;
+        hf = 2;
+      } else if (mix_r2 > 0 && n <= R2MAX) {
+        rg2 = (b < mix_r2);
+        col_off_256 = rg2 ? (b * 2) : (mix_r2 * 2 + (b - mix_r2));
+        blk0 = a * nkc * nrb + (rg2 ? b : (mix_r2 + ((b - mix_r2) >> 1)));
+        hf = rg2 ? 2 : ((b - mix_r2) & 1);
+      } else {
+        rg2 = false;
+        col_off_256 = b;
+        blk0 = a * nkc * nrb + (b >> 1);
+        hf = b & 1;
+      }
+    }
     int* d = qget();
     d[0] = kind;
     d[1] = a;
-    d[2] = b;
+    d[2] = col_off_256;
     d[3] = row0;
     d[4] = n;
     d[5] = tile;
+    d[6] = rg2 ? 1 : 0;
     qput();
     if (kind < 0) break;
     if (kind > K_G2) continue;
     const int e = a;
-    const bool allow_r2 = (kind == K_G1) ? S::kAllowRG2_1 : S::kAllowRG2_2;
-    const bool rg2 = allow_r2 && (n <= R2MAX);
-    const int nrb = kind ? S::kNrb2 : S::kNrb1, nkc = kind ? S::kNkc2 : S::kNkc1;
+    const int nrb = kind ? S::kNrb2 : S::kNrb1;
     const int nkb = (kind ? S::kInter : S::kHidden) / 64;
-    const int blk0 = e * nkc * nrb + (rg2 ? b : b >> 1);
     const u8* wb = kind ? p.w2 : p.w13;
     const Tmap* tw = p.wm + kind;
-    const int hf = rg2 ? 2 : b & 1;
     prefetch_chunk(wb + (size_t)blk0 * WBLK, hf);
     if (kind == K_G1)
       wait_geq(p.ctr + C_READY + tile, min(n, pl.cnt[e] - (row0 - pl.off[e])));
@@ -641,7 +686,7 @@ DEVI void publisher(const Params& p, u8* sm, u32 bars, const int* pq, const Plan
     const int cb = rg2 ? 512 : 256;
     if (kind == K_G1) {
       const size_t row_bytes = (size_t)S::kInter * 2;
-      const size_t col_off = (size_t)bi * cb;
+      const size_t col_off = (size_t)bi * 256;
       for (int k = 0; k < 4; ++k) {
         const int i = lane + k * 32;
         if (i < n) {
@@ -665,7 +710,7 @@ DEVI void publisher(const Params& p, u8* sm, u32 bars, const int* pq, const Plan
       const int nr = rem > 0 ? min(n, rem) : 0;
       if (nr > 0) {
         const size_t row_bytes = (size_t)S::kHidden * 2;
-        const size_t col_off = (size_t)bi * cb;
+        const size_t col_off = (size_t)bi * 256;
         int tjs[4];
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
@@ -714,7 +759,8 @@ item(const Params& p, u8* sm, u32 bars, int* pq, const int* d, int q, int lane, 
   u32 af[DP ? 4 : 2][4];
   int prev = -1;
   constexpr u32 RGS = DP ? 1024 : 512, SO = DP ? SOFF_R2 : R2 ? SOFF_R1 : SOFF;
-  const u32 ring = smem_u32(sm), wo = (R2 ? WOFF_R : WOFF) + q * RGS + lane * 16, so = SO + (q >> 1) * 512 + lane * 16;
+  const u32 ring = smem_u32(sm), wo = (R2 ? WOFF_R : WOFF) + q * RGS + lane * 16,
+            so = SO + (q >> 1) * 256 + (lane >> 1) * 16;
   constexpr int KU = 4 * KPS;
 #pragma unroll 1
   for (int kc = 0; kc < nkb / KU; ++kc) {
@@ -735,7 +781,7 @@ item(const Params& p, u8* sm, u32 bars, int* pq, const int* d, int q, int lane, 
         R2s = ue8m0_pair_to_bf2(hi_w);
         R3 = ue8m0_pair_to_bf2(hi_w >> 16);
         if (R2) {
-          const uint4 sw2 = lds128(st + so + 2048);
+          const uint4 sw2 = lds128(st + so + 1024);
           const u32 lo_w2 = odd ? sw2.z : sw2.x;
           const u32 hi_w2 = odd ? sw2.w : sw2.y;
           Rb0 = ue8m0_pair_to_bf2(lo_w2);
@@ -790,7 +836,7 @@ item(const Params& p, u8* sm, u32 bars, int* pq, const int* d, int q, int lane, 
   const int m = lane_ep >> 3, rr = lane_ep & 7, c = 2 * (q_ep & 3) + (m & 1);
   const u32 sb_off = (8 * (m >> 1) + rr) * RS + (q_ep >> 2) * 128 + (c << 4);
   constexpr bool kSplit = R2 ? (N > 64) : (N > 128);
-  constexpr int kJ0 = kSplit ? (R2 ? 3 : 8) : kJTot;
+  constexpr int kJ0 = kSplit ? (R2 ? 4 : 8) : kJTot;
 
   auto emit_chunk = [&](auto jb_c, auto je_c, bool is_last) {
     constexpr int kJB = decltype(jb_c)::value;
@@ -821,24 +867,8 @@ item(const Params& p, u8* sm, u32 bars, int* pq, const int* d, int q, int lane, 
     }
     fence_async();
     bar_sync(1, 256);
-    if (kind == K_G1) {
-      // 8-warp parallel in-place 128B slab permutation to match helper_gather's
-      // transpose4 layout expected by GEMM2's TMA-loaded wgmma_rs B-operand.
-      const int wq = lane_ep >> 2, wa = lane_ep & 3;
-      constexpr int num_slabs = R2 ? 4 : 2;
-      constexpr int n_rows = 16 * (kJE - kJB);
-      for (int tok = q_ep; tok < n_rows; tok += 8) {
-        for (int sl = 0; sl < num_slabs; ++sl) {
-          const u32 slab = stg_u + tok * RS + sl * 128;
-          const u32 v = lds32(slab + wq * 16 + wa * 4);
-          __syncwarp();
-          sts32(slab + (4 * (wq & 1) + wa) * 16 + (wq >> 1) * 4, v);
-          __syncwarp();
-        }
-      }
-      fence_async();
-      bar_sync(1, 256);
-    }
+    // W13 rows are pre-permuted at load time (permute_g1_slab=True) so G1's
+    // stmatrix output already matches GEMM2's transpose4 layout with zero runtime permute.
     if (q_ep == 0 && lane_ep == 0) {
       int* cur = pq + 8 * ps;
       cur[0] = kind;
@@ -1056,21 +1086,39 @@ __global__ void __launch_bounds__(384, 1) moe_prefill_kernel(const __grid_consta
         else
           count_unit(p, d[1], q, lane, ctid, hist);
       } else if (kind == K_PLAN) {
-        if (q == 0) {
-          if constexpr (kPlanInGlobal) {
-            if (blockIdx.x == 0) {
-              make_plan<S>(p, pl, lane, u0);
+        if constexpr (kPlanInGlobal) {
+          if (blockIdx.x == 0) {
+            const int* src = p.ctr + (p.cl ? C_LB : C_TOT);
+            const bool use_fast = (p.cl != 0) || (__ldcg(src + NE) <= p.cap - kSlotSlack);
+            if (use_fast) {
+              for (int e = ctid; e < NE; e += 256) hist[e] = __ldcg(src + e);
+              bar_sync(1, 256);
+              for (int e = ctid; e < NE; e += 256) {
+                const int c = hist[e];
+                int pos = 0;
+                for (int k = 0; k < NE; ++k) {
+                  const int ck = hist[k];
+                  pos += ck > c || (ck == c && k < e);
+                }
+                hist[NE + e] = pos;
+              }
+              bar_sync(1, 256);
+            }
+            if (q == 0) {
+              make_plan<S>(p, pl, lane, u0, use_fast ? (hist + NE) : nullptr);
               if (lane == 0) {
                 __threadfence();
                 red_release(p.ctr + C_PLANDONE, 1);
+                mbar_arrive(bars + B_PL);
               }
-            } else {
-              if (lane == 0) wait_geq(p.ctr + C_PLANDONE, 1);
-              __syncwarp();
             }
-          } else {
-            make_plan<S>(p, pl, lane, u0);
+          } else if (q == 0) {
+            if (lane == 0) wait_geq(p.ctr + C_PLANDONE, 1);
+            __syncwarp();
+            if (lane == 0) mbar_arrive(bars + B_PL);
           }
+        } else if (q == 0) {
+          make_plan<S>(p, pl, lane, u0);
           if (lane == 0) mbar_arrive(bars + B_PL);
         }
       } else if (kind == K_CMB)
@@ -1081,9 +1129,29 @@ __global__ void __launch_bounds__(384, 1) moe_prefill_kernel(const __grid_consta
 #define ITEM_CASE(W)                                                                                           \
   case W:                                                                                                      \
     if (kind == K_G1) {                                                                                        \
-      item<S, W, S::kAllowRG2_1, ((W) <= 64 && S::kAllowDP1)>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph); \
+      if constexpr ((W) <= R2MAX && S::kAllowRG2_1) {                                                          \
+        item<S, W, true, ((W) <= 64 && S::kAllowDP1)>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);         \
+      } else if constexpr ((W) <= R2MAX && S::kMixRG2_1 > 0) {                                                 \
+        if (d[6]) {                                                                                            \
+          item<S, W, true, ((W) <= 64 && S::kAllowDP1)>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);       \
+        } else {                                                                                               \
+          item<S, W, false, false>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);                            \
+        }                                                                                                      \
+      } else {                                                                                                 \
+        item<S, W, false, false>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);                              \
+      }                                                                                                        \
     } else {                                                                                                   \
-      item<S, W, S::kAllowRG2_2, ((W) <= 64 && S::kAllowDP2)>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph); \
+      if constexpr ((W) <= R2MAX && S::kAllowRG2_2) {                                                          \
+        item<S, W, true, ((W) <= 64 && S::kAllowDP2)>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);         \
+      } else if constexpr ((W) <= R2MAX && S::kMixRG2_2 > 0) {                                                 \
+        if (d[6]) {                                                                                            \
+          item<S, W, true, ((W) <= 64 && S::kAllowDP2)>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);       \
+        } else {                                                                                               \
+          item<S, W, false, false>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);                            \
+        }                                                                                                      \
+      } else {                                                                                                 \
+        item<S, W, false, false>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);                              \
+      }                                                                                                        \
     }                                                                                                          \
     break;
         switch (d[4]) {

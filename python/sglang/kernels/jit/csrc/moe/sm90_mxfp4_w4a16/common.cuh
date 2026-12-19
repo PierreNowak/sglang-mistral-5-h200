@@ -44,11 +44,12 @@ typedef long long i64;
 // Packed weight layout (produced by sglang.kernels.ops.moe.sm90_mxfp4_w4a16_moe
 // pack_mxfp4_weights). A matrix [N, K] of one expert is cut into blocks of
 // 256 output rows x 256 reduction columns. Each block is kWeightBlockBytes
-// (36864 B): 16 row groups x 2048 B of FP4 codes (stored in the MMA fragment
-// order the in-register decoder expects), then 4096 B of shifted UE8M0 block
-// scales. Blocks are ordered [expert][k_chunk][row_block].
+// (34816 B): 16 row groups x 2048 B of FP4 codes (stored in the MMA fragment
+// order the in-register decoder expects), then 2048 B of deduplicated shifted
+// UE8M0 block scales (128 B per 16-row group). Blocks are ordered
+// [expert][k_chunk][row_block].
 // ---------------------------------------------------------------------------
-constexpr int kWeightBlockBytes = 36864;
+constexpr int kWeightBlockBytes = 34816;
 constexpr int kWeightCodeBytes = 32768;
 // Tokens are routed through exactly this many top-k slots; the host pads
 // smaller top-k with id -1 / weight 0.
@@ -84,7 +85,7 @@ SGLANG_SM90_MXFP4_DEVI const u8* weight_block(const void* w, int e, int nkc, int
          (rg & 15) * 2048;
 }
 SGLANG_SM90_MXFP4_DEVI const u8* weight_scales(const void* w, int e, int nkc, int nrg, int kc, int rg) {
-  return weight_block(w, e, nkc, nrg, kc, rg & ~15) + kWeightCodeBytes + (rg & 15) * 256;
+  return weight_block(w, e, nkc, nrg, kc, rg & ~15) + kWeightCodeBytes + (rg & 15) * 128;
 }
 
 template <class T>

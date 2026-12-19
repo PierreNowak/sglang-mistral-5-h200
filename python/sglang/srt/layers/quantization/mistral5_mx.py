@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 import torch
 from torch.nn import Module, Parameter
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
 from sglang.srt.layers.quantization.base_config import (
@@ -58,6 +59,13 @@ class Mistral5MxConfig(QuantizationConfig):
         self.mxfp8_config = Fp8Config(
             is_checkpoint_fp8_serialized=True, use_mxfp8=True, scale_fmt="ue8m0"
         )
+        self.sm90_block_fp8_config: Optional[Fp8Config] = None
+        if self.mxfp8_modules and get_platform().is_sm90:
+            cfg = Fp8Config(
+                is_checkpoint_fp8_serialized=True, use_mxfp8=True, scale_fmt=None
+            )
+            cfg.convert_mxfp8_to_block_fp8 = True
+            self.sm90_block_fp8_config = cfg
 
     @classmethod
     def get_name(cls) -> str:
@@ -97,6 +105,12 @@ class Mistral5MxConfig(QuantizationConfig):
         if isinstance(layer, LinearBase):
             if self.is_mxfp8_module(prefix):
                 if get_platform().is_sm90:
+                    if (
+                        self.sm90_block_fp8_config is not None
+                        and envs.SGLANG_OPT_MISTRAL5_SM90_MXFP8_BLOCK_FP8.get()
+                        and not batch_invariant_or_deterministic()
+                    ):
+                        return Fp8LinearMethod(self.sm90_block_fp8_config)
                     return Mxfp8DequantBf16LinearMethod()
                 return Fp8LinearMethod(self.mxfp8_config)
             return UnquantizedLinearMethod()
@@ -173,12 +187,47 @@ class Mxfp8DequantBf16LinearMethod(UnquantizedLinearMethod):
         layer.register_parameter("weight_scale", scale)
 
     def process_weights_after_loading(self, layer: Module) -> None:
-        bf16_weight = _dequantize_mxfp8_to_bf16(
-            layer.weight.data, layer.weight_scale.data
+        qweight = layer.weight.data
+        scale_u8 = layer.weight_scale.data
+        bf16_weight = _dequantize_mxfp8_to_bf16(qweight, scale_u8)
+        use_exact_w8a16 = (
+            envs.SGLANG_OPT_MISTRAL5_SM90_MXFP8_W8A16.get()
+            and not batch_invariant_or_deterministic()
+            and qweight.is_cuda
+            and qweight.shape[0] % 16 == 0
+            and qweight.shape[1] % 128 == 0
+            and int(scale_u8.min().item()) >= 8
+            and int(scale_u8.max().item()) <= 134
         )
+        if use_exact_w8a16:
+            layer._mxfp8_weight = qweight.contiguous()
+            layer._mxfp8_scale = scale_u8.contiguous()
         delattr(layer, "weight_scale")
         layer.weight = Parameter(bf16_weight, requires_grad=False)
         super().process_weights_after_loading(layer)
+
+    def apply(
+        self,
+        layer: Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        mxfp8_w = layer.__dict__.get("_mxfp8_weight")
+        if (
+            mxfp8_w is not None
+            and bias is None
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+        ):
+            x_2d = x.reshape(-1, x.shape[-1])
+            if 1 <= x_2d.shape[0] <= 16 and x_2d.stride(-1) == 1:
+                from sglang.kernels.ops.gemm.sm90_mxfp8_w8a16_gemm import (
+                    sm90_mxfp8_w8a16_gemm,
+                )
+
+                out = sm90_mxfp8_w8a16_gemm(x_2d, mxfp8_w, layer._mxfp8_scale)
+                return out.reshape(*x.shape[:-1], -1)
+        return super().apply(layer, x, bias)
 
 
 def _mma_layout_scale(scale: torch.Tensor, *, cols: int) -> Parameter:

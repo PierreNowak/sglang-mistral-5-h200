@@ -78,6 +78,12 @@ class SparseMqaForwardMetadata(msgspec.Struct, frozen=True):
     mqa_schedules: tuple[torch.Tensor, ...] | None = None
     chunk_block_tables: tuple[torch.Tensor, ...] | None = None
     chunk_row_to_batch: tuple[torch.Tensor, ...] | None = None
+    ws_kv_slots: torch.Tensor | None = None  # int32 [total_kv]
+    ws_ks: torch.Tensor | None = None  # int32 [rows]
+    ws_ke: torch.Tensor | None = None  # int32 [rows]
+    ws_causal_slots: torch.Tensor | None = None  # int32 [rows, index_topk]
+    ws_union_plan: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int] | None = None
+    ws_union_fallback: tuple[tuple[int, int], ...] = ()
 
 
 def _fast_topk_enabled() -> bool:
@@ -86,6 +92,33 @@ def _fast_topk_enabled() -> bool:
         and envs.SGLANG_OPT_SPARSE_MQA_FAST_TOPK.get()
         and not batch_invariant_or_deterministic()
     )
+
+
+def _prefill_contiguous_enabled() -> bool:
+    return (
+        bool(get_platform().is_sm90)
+        and envs.SGLANG_OPT_SPARSE_MQA_PREFILL_CONTIGUOUS.get()
+        and not batch_invariant_or_deterministic()
+    )
+
+
+def _eager_extend_seq_lens_cpu(forward_batch: ForwardBatch) -> list[int] | None:
+    """Return per-request total causal lengths on CPU for non-speculative EXTEND."""
+    if not forward_batch.forward_mode.is_extend_without_speculative():
+        return None
+    seq_lens_cpu = forward_batch.seq_lens_cpu
+    if seq_lens_cpu is not None and seq_lens_cpu.numel() == forward_batch.batch_size:
+        return [int(x) for x in seq_lens_cpu.tolist()]
+    extend_lens = forward_batch.extend_seq_lens_cpu
+    prefix_lens = forward_batch.extend_prefix_lens_cpu
+    if (
+        extend_lens is not None
+        and prefix_lens is not None
+        and len(extend_lens) == len(prefix_lens) == forward_batch.batch_size
+        and len(extend_lens) > 0
+    ):
+        return [int(p) + int(s) for p, s in zip(prefix_lens, extend_lens)]
+    return None
 
 
 def _eager_extend_max_ctx(forward_batch: ForwardBatch) -> int | None:
@@ -182,8 +215,15 @@ class SparseMqaAttnBackend(AttentionBackend):
         self.kernels = _select_kernels()
         self._attend = _attention_kernel(kernels=self.kernels, fp8=pool.is_fp8)
         self._use_fast_topk = _fast_topk_enabled()
+        self._use_prefill_contiguous = (
+            self._use_fast_topk
+            and self.kernels == "triton"
+            and pool.is_fp8
+            and _prefill_contiguous_enabled()
+        )
         self.forward_metadata: SparseMqaForwardMetadata | None = None
         self._eager_max_ctx: int | None = None
+        self._eager_seq_lens_cpu: list[int] | None = None
 
     # ------------------------------------------------------------------
     # Metadata: hoisted once per forward when fast top-k is active.
@@ -193,9 +233,14 @@ class SparseMqaAttnBackend(AttentionBackend):
     ):
         self.forward_metadata = None
         self._eager_max_ctx = None
+        self._eager_seq_lens_cpu = None
         if not self._use_fast_topk or in_capture:
             return
-        self._eager_max_ctx = _eager_extend_max_ctx(forward_batch)
+        seq_lens_list = _eager_extend_seq_lens_cpu(forward_batch)
+        self._eager_seq_lens_cpu = seq_lens_list
+        self._eager_max_ctx = (
+            max(seq_lens_list) if seq_lens_list else _eager_extend_max_ctx(forward_batch)
+        )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
         self.forward_metadata = None
@@ -216,6 +261,90 @@ class SparseMqaAttnBackend(AttentionBackend):
         topk_lens = rows.context_lens.clamp(max=self.index_topk)
         capturing = torch.cuda.is_current_stream_capturing()
         max_ctx = None if capturing else self._eager_max_ctx
+        seq_lens_cpu = None if capturing else self._eager_seq_lens_cpu
+        if (
+            self._use_prefill_contiguous
+            and seq_lens_cpu is not None
+            and len(seq_lens_cpu) == forward_batch.batch_size
+            and num_rows >= 32
+        ):
+            total_kv = sum(seq_lens_cpu)
+            if 0 < total_kv <= 262_144:
+                from sglang.kernels.ops.attention.dsa.sparse_mqa_prefill_gather import (
+                    build_ws_causal_slots_triton,
+                    gather_req_kv_slots_triton,
+                )
+                from sglang.srt.utils.device import async_h2d
+
+                ws_starts_list = []
+                acc = 0
+                for sl in seq_lens_cpu:
+                    ws_starts_list.append(acc)
+                    acc += sl
+                ws_starts_t = async_h2d(
+                    ws_starts_list, dtype=torch.int32, device=positions.device
+                )
+                seq_lens_t = async_h2d(
+                    seq_lens_cpu, dtype=torch.int32, device=positions.device
+                )
+                ws_kv_slots = gather_req_kv_slots_triton(
+                    self.req_to_token,
+                    req_pool_i32,
+                    ws_starts_t,
+                    seq_lens_t,
+                    total_kv,
+                    max(seq_lens_cpu),
+                )
+                from sglang.kernels.ops.attention.dsa.triton_sparse_mqa import (
+                    build_sparse_mqa_union_groups,
+                )
+
+                extend_lens_cpu = forward_batch.extend_seq_lens_cpu
+                union_plan = None
+                union_fallback: tuple[tuple[int, int], ...] = ()
+                if (
+                    extend_lens_cpu is not None
+                    and len(extend_lens_cpu) == len(seq_lens_cpu)
+                    and sum(extend_lens_cpu) == num_rows
+                ):
+                    union_plan, fb_list = build_sparse_mqa_union_groups(
+                        [int(x) for x in extend_lens_cpu],
+                        seq_lens_cpu,
+                        positions.device,
+                    )
+                    union_fallback = tuple(fb_list)
+                if max_ctx is not None and max_ctx <= self.index_topk:
+                    ws_causal = build_ws_causal_slots_triton(
+                        ws_starts_t, rows.requests, rows.context_lens, self.index_topk
+                    )
+                    self.forward_metadata = SparseMqaForwardMetadata(
+                        rows=rows,
+                        req_pool_i32=req_pool_i32,
+                        page_table=page_table,
+                        score_width=self.score_width,
+                        topk_lens=topk_lens,
+                        causal_slots=ws_causal,
+                        ws_kv_slots=ws_kv_slots,
+                        ws_causal_slots=ws_causal,
+                        ws_union_plan=union_plan,
+                        ws_union_fallback=union_fallback,
+                    )
+                    return
+                ws_ks = ws_starts_t.index_select(0, rows.requests.to(torch.int64))
+                ws_ke = ws_ks + rows.context_lens
+                self.forward_metadata = SparseMqaForwardMetadata(
+                    rows=rows,
+                    req_pool_i32=req_pool_i32,
+                    page_table=page_table,
+                    score_width=self.score_width,
+                    topk_lens=topk_lens,
+                    ws_kv_slots=ws_kv_slots,
+                    ws_ks=ws_ks,
+                    ws_ke=ws_ke,
+                    ws_union_plan=union_plan,
+                    ws_union_fallback=union_fallback,
+                )
+                return
         if max_ctx is not None and max_ctx <= self.index_topk:
             from sglang.kernels.ops.attention.dsa.sparse_mqa_causal_slots import (
                 sparse_mqa_causal_slots_triton,
@@ -372,6 +501,79 @@ class SparseMqaAttnBackend(AttentionBackend):
         else:
             meta = None
             rows = query_rows(forward_batch, num_rows)
+        if meta is not None and meta.ws_kv_slots is not None:
+            from sglang.kernels.ops.attention.dsa.triton_sparse_mqa import (
+                can_use_sparse_mqa_union_prefill,
+                triton_sparse_mqa_fp8_gather_bf16,
+                triton_sparse_mqa_fwd,
+                triton_sparse_mqa_union_bf16_fwd,
+            )
+
+            if meta.ws_causal_slots is not None:
+                ws_slots = meta.ws_causal_slots
+            else:
+                ws_slots = self._topk_slots_contiguous(
+                    layer,
+                    rows,
+                    index_q=index_q,
+                    index_weights=index_weights,
+                    metadata=meta,
+                )
+            kv_bf16 = triton_sparse_mqa_fp8_gather_bf16(
+                self.token_to_kv_pool.get_kv_rows(layer.layer_id),
+                meta.ws_kv_slots,
+            )
+            q = q.reshape(num_rows, layer.tp_q_head_num, SPARSE_MQA_HEAD_DIM).contiguous()
+            out = q.new_empty(num_rows, layer.tp_q_head_num, SPARSE_MQA_HEAD_DIM)
+            topk_lens = (
+                meta.topk_lens
+                if meta.topk_lens is not None
+                else rows.context_lens.clamp(max=self.index_topk)
+            )
+            if meta.ws_union_plan is not None and can_use_sparse_mqa_union_prefill(
+                q, kv_bf16, ws_slots, allow_large_total_kv=True
+            ):
+                triton_sparse_mqa_union_bf16_fwd(
+                    q,
+                    kv_bf16,
+                    ws_slots,
+                    layer.scaling,
+                    topk_lens,
+                    out,
+                    group_plan=meta.ws_union_plan,
+                )
+                for fb_s, fb_e in meta.ws_union_fallback:
+                    triton_sparse_mqa_fwd(
+                        q[fb_s:fb_e],
+                        kv_bf16,
+                        ws_slots[fb_s:fb_e].unsqueeze(1),
+                        layer.scaling,
+                        None,
+                        topk_lens[fb_s:fb_e],
+                        out[fb_s:fb_e],
+                    )
+            elif meta.ws_union_plan is None and not meta.ws_union_fallback and can_use_sparse_mqa_union_prefill(
+                q, kv_bf16, ws_slots
+            ):
+                triton_sparse_mqa_union_bf16_fwd(
+                    q,
+                    kv_bf16,
+                    ws_slots,
+                    layer.scaling,
+                    topk_lens,
+                    out,
+                )
+            else:
+                triton_sparse_mqa_fwd(
+                    q,
+                    kv_bf16,
+                    ws_slots.unsqueeze(1),
+                    layer.scaling,
+                    None,
+                    topk_lens,
+                    out,
+                )
+            return out.view(num_rows, -1)
         slots = self._topk_slots(
             layer,
             forward_batch,
@@ -402,6 +604,138 @@ class SparseMqaAttnBackend(AttentionBackend):
         loc = forward_batch.out_cache_loc
         self.token_to_kv_pool.set_kv_rows(layer.layer_id, loc, k, v)
         self.token_to_kv_pool.set_index_k_buffer(layer.layer_id, loc, index_k)
+
+    def _topk_slots_contiguous(
+        self,
+        layer: RadixAttention,
+        rows: SparseMqaRows,
+        *,
+        index_q: torch.Tensor,
+        index_weights: torch.Tensor,
+        metadata: SparseMqaForwardMetadata,
+    ) -> torch.Tensor:
+        """Contiguous prefill FP8 MQA logits + ragged top-k in workspace coordinates.
+
+        When ``attn_tp_size > 1`` and ``num_rows >= 256``, shards the query rows
+        across the attention TP group so each rank scores only ``1/TP`` of the
+        replicated indexer queries, then all-gathers the int32 top-k indices.
+        """
+        import deep_gemm
+        from sgl_kernel import fast_topk_transform_ragged_fused
+
+        from sglang.kernels.ops.attention.dsa.sparse_mqa_prefill_gather import (
+            gather_paged_index_k_fp8_triton,
+        )
+        from sglang.srt.distributed.parallel_state import get_attn_tp_group
+
+        assert metadata.ws_kv_slots is not None
+        assert metadata.ws_ks is not None
+        assert metadata.ws_ke is not None
+        num_rows = rows.requests.shape[0]
+        total_kv = metadata.ws_kv_slots.shape[0]
+        index_keys = self.token_to_kv_pool.get_index_k_buffer(layer.layer_id)
+        k_fp8, k_scale = gather_paged_index_k_fp8_triton(
+            index_keys, metadata.ws_kv_slots
+        )
+
+        def _score_and_topk(
+            q_slice: torch.Tensor,
+            w_slice: torch.Tensor,
+            ks_slice: torch.Tensor,
+            ke_slice: torch.Tensor,
+            lens_slice: torch.Tensor,
+        ) -> torch.Tensor:
+            n_r = q_slice.shape[0]
+            if n_r == 0:
+                return torch.empty(
+                    (0, self.index_topk), dtype=torch.int32, device=q_slice.device
+                )
+            # Keep each logits tensor <= 512 MB (128M fp32 elements).
+            q_chunk = max(128, min(n_r, 128_000_000 // max(total_kv, 1)))
+            if n_r <= q_chunk:
+                logits = deep_gemm.fp8_mqa_logits(
+                    q_slice.contiguous(),
+                    (k_fp8, k_scale),
+                    w_slice.contiguous(),
+                    ks_slice.contiguous(),
+                    ke_slice.contiguous(),
+                    clean_logits=False,
+                )
+                return fast_topk_transform_ragged_fused(
+                    score=logits,
+                    lengths=lens_slice.contiguous(),
+                    topk_indices_offset=ks_slice.contiguous(),
+                    topk=self.index_topk,
+                    row_starts=ks_slice.contiguous(),
+                )
+            out_slots = torch.empty(
+                (n_r, self.index_topk), dtype=torch.int32, device=q_slice.device
+            )
+            for start in range(0, n_r, q_chunk):
+                end = min(n_r, start + q_chunk)
+                ks_c = ks_slice[start:end].contiguous()
+                ke_c = ke_slice[start:end].contiguous()
+                logits = deep_gemm.fp8_mqa_logits(
+                    q_slice[start:end].contiguous(),
+                    (k_fp8, k_scale),
+                    w_slice[start:end].contiguous(),
+                    ks_c,
+                    ke_c,
+                    clean_logits=False,
+                )
+                out_slots[start:end] = fast_topk_transform_ragged_fused(
+                    score=logits,
+                    lengths=lens_slice[start:end].contiguous(),
+                    topk_indices_offset=ks_c,
+                    topk=self.index_topk,
+                    row_starts=ks_c,
+                )
+                del logits
+            return out_slots
+
+        tp_group = get_attn_tp_group()
+        tp_size = tp_group.world_size
+        # Sharding indexer scoring across TP saves ~3/4 of fp8_mqa_logits + topk
+        # compute at the cost of AllGathering [num_rows, index_topk] int32
+        # (~67 MB at M=8192, ~250-347 us). Only shard when total_kv >= 24576
+        # where the saved compute exceeds the AllGather latency.
+        if tp_size > 1 and num_rows >= tp_size * 64 and total_kv >= 24576:
+            tp_rank = tp_group.rank_in_group
+            local_rows = (num_rows + tp_size - 1) // tp_size
+            r0 = tp_rank * local_rows
+            r1 = min(num_rows, r0 + local_rows)
+            if r0 < r1:
+                local_slots = _score_and_topk(
+                    index_q[r0:r1],
+                    index_weights[r0:r1],
+                    metadata.ws_ks[r0:r1],
+                    metadata.ws_ke[r0:r1],
+                    rows.context_lens[r0:r1],
+                )
+            else:
+                local_slots = torch.empty(
+                    (0, self.index_topk), dtype=torch.int32, device=index_q.device
+                )
+            if local_slots.shape[0] < local_rows:
+                padded = torch.full(
+                    (local_rows, self.index_topk),
+                    -1,
+                    dtype=torch.int32,
+                    device=index_q.device,
+                )
+                if local_slots.shape[0] > 0:
+                    padded[: local_slots.shape[0]] = local_slots
+                local_slots = padded
+            gathered = tp_group.all_gather(local_slots.contiguous(), dim=0)
+            return gathered[:num_rows]
+
+        return _score_and_topk(
+            index_q,
+            index_weights,
+            metadata.ws_ks,
+            metadata.ws_ke,
+            rows.context_lens,
+        )
 
     def _topk_slots(
         self,
@@ -476,6 +810,61 @@ class SparseMqaAttnBackend(AttentionBackend):
         slots = torch.empty(
             (num_rows, self.index_topk), dtype=torch.int32, device=index_q.device
         )
+        # Batch multiple num_sms score chunks into a single top_k_page_table_transform
+        # launch when the combined score buffer fits within 256 MB (64M fp32 elems).
+        max_batch_rows = max(
+            self.num_sms,
+            (min(num_rows, 64_000_000 // max(score_width, 1)) // self.num_sms)
+            * self.num_sms,
+        )
+        if max_batch_rows > self.num_sms and self._use_fast_topk:
+            all_row_to_batch = (
+                torch.cat(chunk_row_to_batch, dim=0)
+                if chunk_row_to_batch is not None
+                else req_pool_i32[rows.requests]
+            )
+            chunk_idx = 0
+            for batch_start in range(0, num_rows, max_batch_rows):
+                batch_end = min(num_rows, batch_start + max_batch_rows)
+                score_parts = []
+                for start in range(batch_start, batch_end, self.num_sms):
+                    end = min(batch_end, start + self.num_sms)
+                    context_lens = rows.context_lens[start:end]
+                    schedule = (
+                        mqa_schedules[chunk_idx] if mqa_schedules is not None else None
+                    )
+                    block_table = (
+                        chunk_block_tables[chunk_idx]
+                        if chunk_block_tables is not None
+                        else page_table[rows.requests[start:end]]
+                    )
+                    score_parts.append(
+                        fp8_mqa_scores(
+                            index_q[start:end],
+                            index_weights[start:end],
+                            index_keys,
+                            block_table=block_table,
+                            context_lens=context_lens,
+                            score_width=score_width,
+                            num_sms=self.num_sms,
+                            schedule=schedule,
+                        )
+                    )
+                    chunk_idx += 1
+                batch_scores = (
+                    score_parts[0]
+                    if len(score_parts) == 1
+                    else torch.cat(score_parts, dim=0)
+                )
+                slots[batch_start:batch_end] = top_k_page_table_transform(
+                    batch_scores,
+                    self.req_to_token,
+                    rows.context_lens[batch_start:batch_end],
+                    self.index_topk,
+                    row_to_batch=all_row_to_batch[batch_start:batch_end],
+                    dsa_graph_safe=True,
+                )
+            return slots
         for chunk_idx, start in enumerate(range(0, num_rows, self.num_sms)):
             end = min(num_rows, start + self.num_sms)
             context_lens = rows.context_lens[start:end]

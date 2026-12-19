@@ -27,6 +27,7 @@ from collections.abc import Iterable
 from typing import List, Optional
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
@@ -119,6 +120,18 @@ def _tiny_latent_gemm_max_tokens(n: int, k: int) -> int:
     if kn <= 13_000_000:
         return 32
     return 16
+
+
+_COMM_ALT_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def _get_comm_alt_stream(device: torch.device) -> torch.cuda.Stream:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _COMM_ALT_STREAMS.get(idx)
+    if stream is None:
+        stream = torch.cuda.Stream(device=device)
+        _COMM_ALT_STREAMS[idx] = stream
+    return stream
 
 
 def _replicated_bf16_max_tokens(linear: ReplicatedLinear) -> int:
@@ -283,7 +296,7 @@ class NemotronShortcutWideResidualConnection(nn.Module):
 
 
 def finalize_wide_residual(model: nn.Module) -> None:
-    """Refresh precomputed WideResidual coefficients and packed indexer weights after weight load."""
+    """Refresh precomputed WideResidual coefficients, packed indexer weights, and fused MoE RS weights after weight load."""
     from sglang.srt.models.mistral_large_5_indexer import MistralLarge5Indexer
 
     for module in model.modules():
@@ -293,6 +306,7 @@ def finalize_wide_residual(model: nn.Module) -> None:
                 NemotronShortcutWideResidualRead,
                 NemotronShortcutWideResidualConnection,
                 MistralLarge5Indexer,
+                NemotronShortcutMoE,
             ),
         ):
             module.finalize()
@@ -304,6 +318,74 @@ def finalize_wide_residual(model: nn.Module) -> None:
 # ---------------------------------------------------------------------------
 # Branches
 # ---------------------------------------------------------------------------
+
+
+def _can_symm_mem_sp_linear(
+    linear: nn.Module,
+    tp_group,
+    total_rows: Optional[int],
+    *,
+    min_rows: int = 1024,
+    min_k: int = 0,
+) -> bool:
+    if (
+        tp_group is None
+        or tp_group.world_size <= 1
+        or total_rows is None
+        or total_rows < min_rows
+        or batch_invariant_or_deterministic()
+        or torch.compiler.is_compiling()
+    ):
+        return False
+    from sglang.srt.layers.layernorm_sp import _HAS_TORCH_SYMM_MEM_FUSED
+
+    return (
+        _HAS_TORCH_SYMM_MEM_FUSED
+        and getattr(linear, "bias", None) is None
+        and isinstance(getattr(linear, "quant_method", None), UnquantizedLinearMethod)
+        and linear.weight.is_cuda
+        and linear.weight.dtype == torch.bfloat16
+        and linear.weight.shape[1] >= min_k
+    )
+
+
+def _symm_mem_sp_ag_matmul(
+    linear: nn.Module,
+    x_shard: torch.Tensor,
+    *,
+    total_rows: int,
+    tp_group,
+    return_a: bool = False,
+) -> tuple[Optional[torch.Tensor], torch.Tensor]:
+    ag_x, mm_outs = torch.ops.symm_mem.fused_all_gather_matmul(
+        x_shard.contiguous(),
+        [linear.weight.t()],
+        gather_dim=0,
+        group_name=tp_group.device_group.group_name,
+        return_A=return_a,
+    )
+    out = mm_outs[0][:total_rows]
+    return (ag_x[:total_rows] if return_a else None), out
+
+
+def _symm_mem_sp_matmul_rs(
+    linear: nn.Module,
+    x: torch.Tensor,
+    *,
+    tp_group,
+) -> torch.Tensor:
+    tp_size = tp_group.world_size
+    num_tokens = x.shape[0]
+    padded = ((num_tokens + tp_size - 1) // tp_size) * tp_size
+    if padded != num_tokens:
+        x = F.pad(x, (0, 0, 0, padded - num_tokens))
+    return torch.ops.symm_mem.fused_matmul_reduce_scatter(
+        x.contiguous(),
+        linear.weight.t(),
+        "sum",
+        scatter_dim=0,
+        group_name=tp_group.device_group.group_name,
+    )
 
 
 class NemotronShortcutMLP(nn.Module):
@@ -354,10 +436,30 @@ class NemotronShortcutMLP(nn.Module):
             parallel.attn_tp_size if parallel_group == "attn_tp" else parallel.tp_size
         )
 
-    def forward(
-        self, x: torch.Tensor, *, skip_all_reduce: bool = False
+    def forward_hidden(
+        self,
+        x: torch.Tensor,
+        *,
+        sp_ag_group=None,
+        sp_total_rows: Optional[int] = None,
     ) -> torch.Tensor:
-        if (
+        if sp_ag_group is not None:
+            if _can_symm_mem_sp_linear(self.up_proj, sp_ag_group, sp_total_rows):
+                _, x = _symm_mem_sp_ag_matmul(
+                    self.up_proj,
+                    x,
+                    total_rows=sp_total_rows,
+                    tp_group=sp_ag_group,
+                    return_a=False,
+                )
+            else:
+                from sglang.srt.layers.layernorm_sp import all_gather_token_rows
+
+                x = all_gather_token_rows(
+                    x, total_rows=sp_total_rows, group=sp_ag_group
+                )
+                x, _ = self.up_proj(x)
+        elif (
             self._tiny_up_max_tokens > 0
             and x.is_cuda
             and x.dtype == torch.bfloat16
@@ -368,9 +470,31 @@ class NemotronShortcutMLP(nn.Module):
             x = tiny_gemm_bf16(x.contiguous(), self.up_proj.weight)
         else:
             x, _ = self.up_proj(x)
-        h = clamped_relu2(
+        return clamped_relu2(
             x, self.clamp_value, use_triton=self._use_triton_clamped_relu2
         )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        skip_all_reduce: bool = False,
+        sp_ag_group=None,
+        sp_rs_group=None,
+        sp_total_rows: Optional[int] = None,
+    ) -> torch.Tensor:
+        h = self.forward_hidden(
+            x, sp_ag_group=sp_ag_group, sp_total_rows=sp_total_rows
+        )
+        if sp_rs_group is not None:
+            if _can_symm_mem_sp_linear(
+                self.down_proj, sp_rs_group, h.shape[0], min_rows=5120, min_k=1536
+            ):
+                return _symm_mem_sp_matmul_rs(self.down_proj, h, tp_group=sp_rs_group)
+            from sglang.srt.layers.layernorm_sp import reduce_scatter_token_rows
+
+            out, _ = self.down_proj(h, skip_all_reduce=True)
+            return reduce_scatter_token_rows(out, group=sp_rs_group)
         if (
             (skip_all_reduce or self._down_tp_size == 1)
             and self._tiny_down_max_tokens > 0
@@ -469,6 +593,7 @@ class NemotronShortcutGDPMixer(nn.Module):
             A_log=self.A_log,
             dt_bias=self.dt_bias,
         )
+        self.attn.g_clamp_value = self.g_clamp_value
 
     def forward(
         self,
@@ -476,9 +601,49 @@ class NemotronShortcutGDPMixer(nn.Module):
         forward_batch: ForwardBatch,
         *,
         skip_all_reduce: bool = False,
+        sp_ag_group=None,
+        sp_rs_group=None,
+        sp_total_rows: Optional[int] = None,
     ) -> torch.Tensor:
-        projected, _ = self.in_proj(hidden_states)
-        if self._use_fused_in_proj_split and projected.is_cuda:
+        if sp_ag_group is not None:
+            if _can_symm_mem_sp_linear(self.in_proj, sp_ag_group, sp_total_rows):
+                _, projected = _symm_mem_sp_ag_matmul(
+                    self.in_proj,
+                    hidden_states,
+                    total_rows=sp_total_rows,
+                    tp_group=sp_ag_group,
+                    return_a=False,
+                )
+            else:
+                from sglang.srt.layers.layernorm_sp import all_gather_token_rows
+
+                hidden_states = all_gather_token_rows(
+                    hidden_states, total_rows=sp_total_rows, group=sp_ag_group
+                )
+                projected, _ = self.in_proj(hidden_states)
+        else:
+            projected, _ = self.in_proj(hidden_states)
+        if (
+            self._use_fused_in_proj_split
+            and projected.is_cuda
+            and projected.stride(-1) == 1
+            and (
+                (
+                    projected.shape[0] >= 64
+                    and forward_batch.forward_mode.is_extend_without_speculative()
+                )
+                or (
+                    self.g_clamp_value is None
+                    and forward_batch.forward_mode.is_target_verify()
+                )
+            )
+        ):
+            # Zero-copy column views on prefill (and target verify when no decay
+            # clamp is needed): causal_conv1d, gdp_conv_split, gdp_verify_replay,
+            # gdp_gates_triton, and RMSNormGated all accept strided rows.
+            z, mixed_vkq, b, a = projected.split(self.split_sizes, dim=-1)
+            self.attn._prefill_needs_decay_clamp = self.g_clamp_value is not None
+        elif self._use_fused_in_proj_split and projected.is_cuda:
             from sglang.kernels.ops.attention.gdp_in_proj_split import (
                 gdp_split_in_proj_triton,
             )
@@ -493,15 +658,28 @@ class NemotronShortcutGDPMixer(nn.Module):
                 dt_bias=self.dt_bias,
                 g_clamp_value=self.g_clamp_value,
             )
+            self.attn._prefill_needs_decay_clamp = False
         else:
             z, mixed_vkq, b, a = projected.split(self.split_sizes, dim=-1)
             if self.g_clamp_value is not None:
                 a = self._clamp_decay_input(a)
             mixed_vkq = mixed_vkq.contiguous()
             z = z.contiguous()
+            self.attn._prefill_needs_decay_clamp = False
         core = self.attn(forward_batch, mixed_qkv=mixed_vkq, a=a, b=b)
         core = core.reshape(-1, self.value_dim)
         core = self.norm(core, z)
+        if sp_rs_group is not None:
+            if _can_symm_mem_sp_linear(
+                self.out_proj, sp_rs_group, core.shape[0], min_rows=5120, min_k=1536
+            ):
+                return _symm_mem_sp_matmul_rs(
+                    self.out_proj, core, tp_group=sp_rs_group
+                )
+            from sglang.srt.layers.layernorm_sp import reduce_scatter_token_rows
+
+            out, _ = self.out_proj(core, skip_all_reduce=True)
+            return reduce_scatter_token_rows(out, group=sp_rs_group)
         if (
             (skip_all_reduce or self._out_tp_size == 1)
             and self._tiny_out_max_tokens > 0
@@ -631,13 +809,53 @@ class NemotronShortcutAttention(nn.Module):
         forward_batch: ForwardBatch,
         *,
         skip_all_reduce: bool = False,
+        sp_ag_group=None,
+        sp_rs_group=None,
+        sp_total_rows: Optional[int] = None,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
+        if sp_ag_group is not None:
+            if _can_symm_mem_sp_linear(self.qkv_proj, sp_ag_group, sp_total_rows):
+                hidden_states, qkv = _symm_mem_sp_ag_matmul(
+                    self.qkv_proj,
+                    hidden_states,
+                    total_rows=sp_total_rows,
+                    tp_group=sp_ag_group,
+                    return_a=self.indexer is not None,
+                )
+            else:
+                from sglang.srt.layers.layernorm_sp import all_gather_token_rows
+
+                hidden_states = all_gather_token_rows(
+                    hidden_states, total_rows=sp_total_rows, group=sp_ag_group
+                )
+                qkv, _ = self.qkv_proj(hidden_states)
+        else:
+            qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         if self.indexer is None:
             out = self.attn(q, k, v, forward_batch)
+        elif isinstance(self.indexer, MistralLarge5Indexer):
+            attn_backend = getattr(forward_batch, "attn_backend", None)
+            full_backend = getattr(attn_backend, "full_attn_backend", attn_backend)
+            fwd_meta = getattr(full_backend, "forward_metadata", None)
+            need_q = not (
+                fwd_meta is not None
+                and getattr(fwd_meta, "causal_slots", None) is not None
+            )
+            out = self.attn(
+                q, k, v, forward_batch, **self.indexer(hidden_states, need_q=need_q)
+            )
         else:
             out = self.attn(q, k, v, forward_batch, **self.indexer(hidden_states))
+        if sp_rs_group is not None:
+            if _can_symm_mem_sp_linear(
+                self.o_proj, sp_rs_group, out.shape[0], min_rows=5120, min_k=1024
+            ):
+                return _symm_mem_sp_matmul_rs(self.o_proj, out, tp_group=sp_rs_group)
+            from sglang.srt.layers.layernorm_sp import reduce_scatter_token_rows
+
+            out, _ = self.o_proj(out, skip_all_reduce=True)
+            return reduce_scatter_token_rows(out, group=sp_rs_group)
         if (
             (skip_all_reduce or self._o_tp_size == 1)
             and self._tiny_o_max_tokens > 0
@@ -780,6 +998,7 @@ class NemotronShortcutMoE(nn.Module):
         prefix: str,
     ):
         super().__init__()
+        self.layer_id = layer_id
         self.routed_scaling_factor = config.routed_scaling_factor
         self.gate = ReplicatedLinear(
             config.hidden_size,
@@ -955,6 +1174,36 @@ class NemotronShortcutMoE(nn.Module):
             parallel_group=fc2_group,
         )
 
+    def finalize(self) -> None:
+        """Pre-pack concatenated [shared.down_proj, fc2_latent_proj]^T before KV-cache sizing
+        so SymmMem fused_matmul_reduce_scatter allocates 0 bytes post-init."""
+        self._w_down_fc2_cat_t = None
+        if (
+            self._use_row_parallel_fc2
+            and self._can_strided_fc2
+            and hasattr(self, "shared_experts")
+            and hasattr(self.shared_experts, "down_proj")
+            and hasattr(self.shared_experts.down_proj, "weight")
+            and hasattr(self.fc2_latent_proj, "weight")
+            and self.shared_experts.down_proj.weight.is_cuda
+            and self.shared_experts.down_proj.weight.dtype == torch.bfloat16
+            and self.fc2_latent_proj.weight.dtype == torch.bfloat16
+            and get_platform().is_sm90
+            and get_parallel().tp_size > 1
+            and not batch_invariant_or_deterministic()
+        ):
+            self._w_down_fc2_cat_t = (
+                torch.cat(
+                    (
+                        self.shared_experts.down_proj.weight,
+                        self.fc2_latent_proj.weight,
+                    ),
+                    dim=1,
+                )
+                .t()
+                .contiguous()
+            )
+
     def _run_router(self, routed_input: torch.Tensor) -> torch.Tensor:
         # Megatron routes in FP32; BF16 operands with FP32 accumulation match it.
         if (
@@ -979,6 +1228,7 @@ class NemotronShortcutMoE(nn.Module):
         *,
         skip_all_reduce: bool = False,
         normed: Optional[torch.Tensor] = None,
+        shared_partial: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if routed.shape[0] == 0:
             return shared_input.new_empty((0, shared_input.shape[1]))
@@ -1002,12 +1252,32 @@ class NemotronShortcutMoE(nn.Module):
                         x_slice,
                         self.fc2_latent_proj.weight,
                     )
+                    if shared_partial is None:
+                        shared_partial = self.shared_experts(
+                            shared_input, skip_all_reduce=True
+                        )
+                    shared_partial.add_(out_partial)
                 else:
-                    out_partial = F.linear(x_slice, self.fc2_latent_proj.weight)
+                    if shared_partial is None:
+                        shared_partial = self.shared_experts(
+                            shared_input, skip_all_reduce=True
+                        )
+                    # Fuse shared_partial + (x_slice @ W_fc2^T) into cuBLAS beta=1 epilogue.
+                    torch.addmm(
+                        shared_partial,
+                        x_slice,
+                        self.fc2_latent_proj.weight.t(),
+                        beta=1.0,
+                        alpha=1.0,
+                        out=shared_partial,
+                    )
             else:
                 out_partial, _ = self.fc2_latent_proj(normed, skip_all_reduce=True)
-            shared_partial = self.shared_experts(shared_input, skip_all_reduce=True)
-            shared_partial.add_(out_partial)
+                if shared_partial is None:
+                    shared_partial = self.shared_experts(
+                        shared_input, skip_all_reduce=True
+                    )
+                shared_partial.add_(out_partial)
             if skip_all_reduce:
                 return shared_partial
             if self._use_latent_dp_moe:
@@ -1031,7 +1301,14 @@ class NemotronShortcutMoE(nn.Module):
         local_rows = routed_input.shape[0]
         if local_rows > 0:
             router_logits = self._run_router(routed_input)
-            local_topk = self.topk(routed_input, router_logits)
+            from sglang.srt.eplb.expert_distribution import (
+                get_global_expert_distribution_recorder,
+            )
+
+            with get_global_expert_distribution_recorder().with_current_layer(
+                self.layer_id
+            ):
+                local_topk = self.topk(routed_input, router_logits)
             local_weights = local_topk.topk_weights.contiguous()
             local_ids = local_topk.topk_ids.contiguous()
             local_latent = _replicated_bf16_linear(
@@ -1086,6 +1363,11 @@ class NemotronShortcutMoE(nn.Module):
         *,
         skip_final_all_reduce: bool = False,
         latent_ar_comm=None,
+        sp_routed_input: bool = False,
+        sp_shared_input: bool = False,
+        sp_total_rows: Optional[int] = None,
+        sp_tp_group=None,
+        sp_rs_group=None,
     ) -> torch.Tensor:
         if not self.gather_tokens:
             return self._forward(
@@ -1093,6 +1375,11 @@ class NemotronShortcutMoE(nn.Module):
                 shared_input,
                 skip_final_all_reduce=skip_final_all_reduce,
                 latent_ar_comm=latent_ar_comm,
+                sp_routed_input=sp_routed_input,
+                sp_shared_input=sp_shared_input,
+                sp_total_rows=sp_total_rows,
+                sp_tp_group=sp_tp_group,
+                sp_rs_group=sp_rs_group,
             )
         if self._use_latent_dp_moe:
             return self._forward_latent_dp(
@@ -1120,14 +1407,19 @@ class NemotronShortcutMoE(nn.Module):
         *,
         skip_final_all_reduce: bool = False,
         latent_ar_comm=None,
+        sp_routed_input: bool = False,
+        sp_shared_input: bool = False,
+        sp_total_rows: Optional[int] = None,
+        sp_tp_group=None,
+        sp_rs_group=None,
     ) -> torch.Tensor:
-        router_logits = self._run_router(routed_input)
         xdec_state = (
             self.experts.__dict__.get("sm90_mxfp4_xdec_state")
             if self._use_fused_ep_routing and routed_input.is_cuda
             else None
         )
         use_fused_ep_xdec = False
+        num_token_non_padded = None
         if (
             xdec_state is not None
             and not self.gather_tokens
@@ -1141,6 +1433,23 @@ class NemotronShortcutMoE(nn.Module):
                 )
                 if expert_location_dispatch_info is None:
                     use_fused_ep_xdec = True
+
+        can_sp_routed = (
+            sp_routed_input
+            and use_fused_ep_xdec
+            and num_token_non_padded is None
+            and sp_total_rows is not None
+            and sp_tp_group is not None
+            and routed_input.dtype == torch.bfloat16
+        )
+        if sp_routed_input and not can_sp_routed:
+            from sglang.srt.layers.layernorm_sp import all_gather_token_rows
+
+            routed_input = all_gather_token_rows(
+                routed_input, total_rows=sp_total_rows, group=sp_tp_group
+            )
+
+        router_logits = self._run_router(routed_input)
 
         if use_fused_ep_xdec:
             from sglang.kernels.ops.moe.nemotron_shortcut_routing import (
@@ -1158,31 +1467,153 @@ class NemotronShortcutMoE(nn.Module):
                 if self._ep_size > 1
                 else -1
             )
-            topk_weights, topk_ids = nemotron_shortcut_sigmoid_topk_triton(
-                gating_output=router_logits,
-                topk=self.top_k,
-                renormalize=self._renormalize,
-                bias=self.gate.e_score_correction_bias,
-                bias_space=self._bias_space,
-                routed_scaling_factor=self.routed_scaling_factor,
-                ep_start=ep_start,
-                ep_end=ep_end,
-                num_token_non_padded=num_token_non_padded,
+            if can_sp_routed:
+                from sglang.srt.layers.layernorm_sp import all_gather_token_rows
+
+                # Compute global routing + latent on local SP shard (1/TP rows),
+                # then gather [latent | topk_weights | topk_ids] in one collective
+                # instead of gathering full hidden_size before redundant GEMMs.
+                local_weights, local_ids = nemotron_shortcut_sigmoid_topk_triton(
+                    gating_output=router_logits,
+                    topk=self.top_k,
+                    renormalize=self._renormalize,
+                    bias=self.gate.e_score_correction_bias,
+                    bias_space=self._bias_space,
+                    routed_scaling_factor=self.routed_scaling_factor,
+                    ep_start=0,
+                    ep_end=-1,
+                    num_token_non_padded=None,
+                )
+                latent_local = _replicated_bf16_linear(
+                    self.fc1_latent_proj,
+                    routed_input,
+                    max_tokens=self._tiny_fc1_latent_max_tokens,
+                )
+                k2 = 2 * self.top_k
+                packed_local = torch.cat(
+                    (
+                        latent_local,
+                        local_weights.contiguous().view(torch.bfloat16),
+                        local_ids.contiguous().view(torch.bfloat16),
+                    ),
+                    dim=-1,
+                )
+                packed_full = all_gather_token_rows(
+                    packed_local, total_rows=sp_total_rows, group=sp_tp_group
+                )
+                lat_dim = self.moe_latent_size
+                latent = packed_full[:, :lat_dim].contiguous()
+                topk_weights = (
+                    packed_full[:, lat_dim : lat_dim + k2]
+                    .contiguous()
+                    .view(torch.float32)
+                )
+                topk_ids = (
+                    packed_full[:, lat_dim + k2 :].contiguous().view(torch.int32)
+                )
+                if self._ep_size > 1:
+                    local_id = topk_ids - ep_start
+                    topk_ids = torch.where(
+                        (local_id >= 0) & (local_id < self._num_local_routed),
+                        local_id,
+                        -1,
+                    )
+            else:
+                topk_weights, topk_ids = nemotron_shortcut_sigmoid_topk_triton(
+                    gating_output=router_logits,
+                    topk=self.top_k,
+                    renormalize=self._renormalize,
+                    bias=self.gate.e_score_correction_bias,
+                    bias_space=self._bias_space,
+                    routed_scaling_factor=self.routed_scaling_factor,
+                    ep_start=ep_start,
+                    ep_end=ep_end,
+                    num_token_non_padded=num_token_non_padded,
+                )
+                latent = _replicated_bf16_linear(
+                    self.fc1_latent_proj,
+                    routed_input,
+                    max_tokens=self._tiny_fc1_latent_max_tokens,
+                )
+
+            use_symm_shared_ag = (
+                sp_shared_input
+                and _can_symm_mem_sp_linear(
+                    self.shared_experts.up_proj, sp_tp_group, sp_total_rows
+                )
             )
-            latent = _replicated_bf16_linear(
-                self.fc1_latent_proj,
-                routed_input,
-                max_tokens=self._tiny_fc1_latent_max_tokens,
-            )
-            routed = run_sm90_mxfp4_xdec_moe(
-                state=xdec_state,
-                hidden_states=latent,
-                topk_ids=topk_ids,
-                topk_weights=topk_weights,
-                routed_scaling_factor=None,
-            )
+            if use_symm_shared_ag:
+                # Run persistent moe_prefill_kernel uncontended on the main stream;
+                # shared_experts.up_proj will pipeline its copy-engine AllGather
+                # directly inside fused_all_gather_matmul without SM contention.
+                routed = run_sm90_mxfp4_xdec_moe(
+                    state=xdec_state,
+                    hidden_states=latent,
+                    topk_ids=topk_ids,
+                    topk_weights=topk_weights,
+                    routed_scaling_factor=None,
+                )
+            elif (
+                sp_shared_input
+                and sp_tp_group is not None
+                and sp_total_rows is not None
+                and sp_total_rows >= 256
+                and not torch.compiler.is_compiling()
+            ):
+                # Keep collective (AllGather) on the main stream (required by PyNccl/ca_comm
+                # and CUDA graph capture), and run pure-compute routed MoE on alt_stream.
+                from sglang.srt.layers.layernorm_sp import all_gather_token_rows
+
+                moe_cur_stream = torch.cuda.current_stream(latent.device)
+                moe_alt_stream = _get_comm_alt_stream(latent.device)
+                moe_alt_stream.wait_stream(moe_cur_stream)
+                with torch.cuda.stream(moe_alt_stream):
+                    routed = run_sm90_mxfp4_xdec_moe(
+                        state=xdec_state,
+                        hidden_states=latent,
+                        topk_ids=topk_ids,
+                        topk_weights=topk_weights,
+                        routed_scaling_factor=None,
+                    )
+                if not torch.cuda.is_current_stream_capturing():
+                    latent.record_stream(moe_alt_stream)
+                    topk_ids.record_stream(moe_alt_stream)
+                    topk_weights.record_stream(moe_alt_stream)
+                    routed.record_stream(moe_alt_stream)
+                shared_input = all_gather_token_rows(
+                    shared_input, total_rows=sp_total_rows, group=sp_tp_group
+                )
+                moe_cur_stream.wait_stream(moe_alt_stream)
+            else:
+                if sp_shared_input and sp_tp_group is not None:
+                    from sglang.srt.layers.layernorm_sp import all_gather_token_rows
+
+                    shared_input = all_gather_token_rows(
+                        shared_input, total_rows=sp_total_rows, group=sp_tp_group
+                    )
+                routed = run_sm90_mxfp4_xdec_moe(
+                    state=xdec_state,
+                    hidden_states=latent,
+                    topk_ids=topk_ids,
+                    topk_weights=topk_weights,
+                    routed_scaling_factor=None,
+                )
         else:
-            topk_output = self.topk(routed_input, router_logits)
+            use_symm_shared_ag = False
+            if sp_shared_input and sp_tp_group is not None:
+                from sglang.srt.layers.layernorm_sp import all_gather_token_rows
+
+                shared_input = all_gather_token_rows(
+                    shared_input, total_rows=sp_total_rows, group=sp_tp_group
+                )
+            from sglang.srt.eplb.expert_distribution import (
+                get_global_expert_distribution_recorder,
+            )
+
+            with get_global_expert_distribution_recorder().with_current_layer(
+                self.layer_id
+            ):
+                topk_output = self.topk(routed_input, router_logits)
             latent = _replicated_bf16_linear(
                 self.fc1_latent_proj,
                 routed_input,
@@ -1190,6 +1621,7 @@ class NemotronShortcutMoE(nn.Module):
             )
             routed = self.experts(latent, topk_output)
         normed = None
+        shared_partial = None
         if self.reduce_routed:
             if (
                 self._use_fused_latent_ar_norm
@@ -1208,14 +1640,94 @@ class NemotronShortcutMoE(nn.Module):
                     num_norm_rows=routed.shape[0],
                     cluster_size=self._latent_ar_cluster_size,
                 )
+            elif use_symm_shared_ag:
+                # Avoid alt_stream contention during AllReduce; let shared_experts
+                # use copy-engine fused_all_gather_matmul cleanly on the main stream.
+                routed = tensor_model_parallel_all_reduce(routed)
+                normed = self.fc2_norm(routed)
+                if (
+                    sp_rs_group is not None
+                    and self._use_row_parallel_fc2
+                    and self._can_strided_fc2
+                    and normed.is_cuda
+                    and normed.dtype == torch.bfloat16
+                    and _can_symm_mem_sp_linear(
+                        self.shared_experts.down_proj,
+                        sp_rs_group,
+                        sp_total_rows,
+                        min_rows=5120,
+                        min_k=1536,
+                    )
+                    and _can_symm_mem_sp_linear(
+                        self.fc2_latent_proj,
+                        sp_rs_group,
+                        sp_total_rows,
+                        min_rows=5120,
+                        min_k=0,
+                    )
+                ):
+                    sh_h = self.shared_experts.forward_hidden(
+                        shared_input,
+                        sp_ag_group=sp_tp_group,
+                        sp_total_rows=sp_total_rows,
+                    )
+                    k_local = self.fc2_latent_proj.input_size_per_partition
+                    start = self._fc2_tp_rank * k_local
+                    x_cat = torch.cat((sh_h, normed[:, start : start + k_local]), dim=-1)
+                    tp_size = sp_rs_group.world_size
+                    padded = ((x_cat.shape[0] + tp_size - 1) // tp_size) * tp_size
+                    if padded != x_cat.shape[0]:
+                        x_cat = F.pad(x_cat, (0, 0, 0, padded - x_cat.shape[0]))
+                    w_cat_t = getattr(self, "_w_down_fc2_cat_t", None)
+                    if w_cat_t is not None:
+                        return torch.ops.symm_mem.fused_matmul_reduce_scatter(
+                            x_cat.contiguous(),
+                            w_cat_t,
+                            "sum",
+                            scatter_dim=0,
+                            group_name=sp_rs_group.device_group.group_name,
+                        )
+                shared_partial = self.shared_experts(
+                    shared_input,
+                    skip_all_reduce=True,
+                    sp_ag_group=sp_tp_group,
+                    sp_total_rows=sp_total_rows,
+                )
+            elif (
+                self._use_row_parallel_fc2
+                and routed.is_cuda
+                and routed.shape[0] >= 256
+                and not torch.compiler.is_compiling()
+            ):
+                # Keep AllReduce (+ fc2_norm) on main stream; run pure-compute
+                # shared_experts on alt_stream (identical to deepseek_v2.py).
+                sh_cur_stream = torch.cuda.current_stream(shared_input.device)
+                sh_alt_stream = _get_comm_alt_stream(shared_input.device)
+                sh_alt_stream.wait_stream(sh_cur_stream)
+                with torch.cuda.stream(sh_alt_stream):
+                    shared_partial = self.shared_experts(
+                        shared_input, skip_all_reduce=True
+                    )
+                if not torch.cuda.is_current_stream_capturing():
+                    shared_input.record_stream(sh_alt_stream)
+                    shared_partial.record_stream(sh_alt_stream)
+                routed = tensor_model_parallel_all_reduce(routed)
+                normed = self.fc2_norm(routed)
+                sh_cur_stream.wait_stream(sh_alt_stream)
             else:
                 routed = tensor_model_parallel_all_reduce(routed)
-        return self._run_fc2_and_shared(
+        out = self._run_fc2_and_shared(
             routed,
             shared_input,
             skip_all_reduce=skip_final_all_reduce,
             normed=normed,
+            shared_partial=shared_partial,
         )
+        if sp_rs_group is not None:
+            from sglang.srt.layers.layernorm_sp import reduce_scatter_token_rows
+
+            return reduce_scatter_token_rows(out, group=sp_rs_group)
+        return out
 
 
 def _can_use_max_len_dp_all_gather(
@@ -1550,7 +2062,31 @@ class NemotronShortcutTextModel(nn.Module):
         self._use_fused_wide_residual = _sm90_fusion_enabled(
             envs.SGLANG_OPT_NEMOTRON_SHORTCUT_FUSED_WIDE_RESIDUAL
         )
+        self._use_sp_prefill = (
+            self._use_fused_wide_residual
+            and envs.SGLANG_OPT_NEMOTRON_SHORTCUT_SP_PREFILL.get()
+        )
+        self._use_cross_layer_wr = (
+            self._use_fused_wide_residual
+            and (
+                envs.SGLANG_OPT_NEMOTRON_SHORTCUT_CROSS_LAYER_WR.get()
+                or self._use_sp_prefill
+            )
+        )
+        parallel = get_parallel()
+        self._supports_sp_wide_residual = (
+            parallel.attn_tp_size == parallel.tp_size
+            and parallel.tp_size > 1
+            and parallel.attn_cp_size == 1
+            and not is_dp_attention_enabled()
+            and all(
+                layer.moe._use_row_parallel_fc2 and not layer.moe.gather_tokens
+                for layer in self.layers
+                if isinstance(layer, ShortcutMoELayer)
+            )
+        )
         self._boundary_reads: Optional[tuple[tuple, ...]] = None
+        self._boundary_logits: tuple[tuple, ...] = self._build_boundary_logits()
         self._ar_wide_residual_lease = self._request_ar_wide_residual_lease(config)
         if self._ar_wide_residual_lease is not None:
             self._direct_weight_update_error = (
@@ -1763,6 +2299,259 @@ class NemotronShortcutTextModel(nn.Module):
                 )
         return in1
 
+    def _build_boundary_logits(self) -> tuple[tuple, ...]:
+        reads = []
+        for layer in self.layers:
+            if isinstance(layer, ShortcutMoELayer):
+                reads.append(
+                    (
+                        layer.shortcut_read.logit,
+                        layer.shortcut_input_layernorm.weight,
+                        layer.shortcut_input_layernorm.variance_epsilon,
+                        layer.mixer_residual_connection.read_logit,
+                        layer.input_layernorm.weight,
+                        layer.input_layernorm.variance_epsilon,
+                    )
+                )
+            else:
+                reads.append(
+                    (
+                        layer.residual_connection.read_logit,
+                        layer.input_layernorm.weight,
+                        layer.input_layernorm.variance_epsilon,
+                        None,
+                        None,
+                        1e-6,
+                    )
+                )
+        reads.append(
+            (
+                self.residual_readout.logit,
+                self.norm.weight,
+                self.norm.variance_epsilon,
+                None,
+                None,
+                1e-6,
+            )
+        )
+        return tuple(reads)
+
+    def _forward_cross_layer_wide_residual(
+        self,
+        input_embeds: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *,
+        use_sp: bool,
+    ) -> torch.Tensor:
+        from sglang.kernels.ops.layernorm.nemotron_shortcut_wide_residual import (
+            wide_residual_dual_read_rmsnorm_triton,
+            wide_residual_read_rmsnorm_triton,
+            wide_residual_write_and_read_rmsnorm_triton,
+        )
+        from sglang.srt.layers.layernorm_sp import (
+            all_gather_token_rows,
+            reduce_scatter_token_rows,
+            shard_token_rows,
+        )
+
+        num_tokens = input_embeds.shape[0]
+        if use_sp:
+            tp_group = get_parallel().tp_group
+            streams = (
+                shard_token_rows(input_embeds, group=tp_group)
+                .repeat(1, self.num_streams)
+                .to(self.residual_dtype)
+            )
+        else:
+            tp_group = None
+            streams = input_embeds.repeat(1, self.num_streams).to(self.residual_dtype)
+
+        sp_moe_input = use_sp and not batch_invariant_or_deterministic()
+        sp_fused_comm = (
+            use_sp
+            and num_tokens >= 256
+            and not batch_invariant_or_deterministic()
+            and not torch.compiler.is_compiling()
+        )
+        first = self.layers[0]
+        if isinstance(first, ShortcutMoELayer):
+            in1, in2 = wide_residual_dual_read_rmsnorm_triton(
+                streams=streams,
+                num_streams=first.shortcut_read.num_streams,
+                r1_logit=first.shortcut_read.logit,
+                w1=first.shortcut_input_layernorm.weight,
+                eps1=first.shortcut_input_layernorm.variance_epsilon,
+                r2_logit=first.mixer_residual_connection.read_logit,
+                w2=first.input_layernorm.weight,
+                eps2=first.input_layernorm.variance_epsilon,
+            )
+            if use_sp:
+                if not sp_moe_input:
+                    in1 = all_gather_token_rows(
+                        in1, total_rows=num_tokens, group=tp_group
+                    )
+                if not sp_fused_comm:
+                    in2 = all_gather_token_rows(
+                        in2, total_rows=num_tokens, group=tp_group
+                    )
+        else:
+            in1 = wide_residual_read_rmsnorm_triton(
+                streams=streams,
+                num_streams=first.residual_connection.num_streams,
+                read_logit=first.residual_connection.read_logit,
+                norm_weight=first.input_layernorm.weight,
+                eps=first.input_layernorm.variance_epsilon,
+            )
+            if use_sp and not sp_fused_comm:
+                in1 = all_gather_token_rows(in1, total_rows=num_tokens, group=tp_group)
+            in2 = None
+
+        last_idx = len(self.layers) - 1
+        for i, layer in enumerate(self.layers):
+            nr1, nw1, ne1, nr2, nw2, ne2 = self._boundary_logits[i + 1]
+            if isinstance(layer, ShortcutMoELayer):
+                assert in2 is not None
+                mixer = layer.mixer if layer.uses_gdp else layer.self_attn
+                if use_sp:
+                    if sp_fused_comm:
+                        mixer_update = mixer(
+                            in2,
+                            forward_batch,
+                            skip_all_reduce=True,
+                            sp_ag_group=tp_group,
+                            sp_rs_group=tp_group,
+                            sp_total_rows=num_tokens,
+                        )
+                    else:
+                        mixer_partial = mixer(in2, forward_batch, skip_all_reduce=True)
+                        mixer_update = reduce_scatter_token_rows(
+                            mixer_partial, group=tp_group
+                        )
+                else:
+                    mixer_update = mixer(in2, forward_batch)
+                streams, shared_input, _ = wide_residual_write_and_read_rmsnorm_triton(
+                    streams=streams,
+                    update=mixer_update,
+                    num_streams=layer.mixer_residual_connection.num_streams,
+                    write_logit=layer.mixer_residual_connection.write_logit,
+                    retention_logit=layer.mixer_residual_connection.retention_logit,
+                    max_forget=layer.mixer_residual_connection.max_forget,
+                    r1_logit=layer.moe_residual_connection.read_logit,
+                    w1=layer.pre_moe_layernorm.weight,
+                    eps1=layer.pre_moe_layernorm.variance_epsilon,
+                )
+                assert shared_input is not None
+                if use_sp:
+                    if sp_moe_input:
+                        moe_update = layer.moe(
+                            in1,
+                            shared_input,
+                            forward_batch,
+                            skip_final_all_reduce=True,
+                            sp_routed_input=True,
+                            sp_shared_input=True,
+                            sp_total_rows=num_tokens,
+                            sp_tp_group=tp_group,
+                            sp_rs_group=tp_group if sp_fused_comm else None,
+                        )
+                        if not sp_fused_comm:
+                            moe_update = reduce_scatter_token_rows(
+                                moe_update, group=tp_group
+                            )
+                    else:
+                        shared_input = all_gather_token_rows(
+                            shared_input, total_rows=num_tokens, group=tp_group
+                        )
+                        moe_partial = layer.moe(
+                            in1, shared_input, forward_batch, skip_final_all_reduce=True
+                        )
+                        moe_update = reduce_scatter_token_rows(
+                            moe_partial, group=tp_group
+                        )
+                else:
+                    moe_update = layer.moe(in1, shared_input, forward_batch)
+                streams, in1, in2 = wide_residual_write_and_read_rmsnorm_triton(
+                    streams=streams,
+                    update=moe_update,
+                    num_streams=layer.moe_residual_connection.num_streams,
+                    write_logit=layer.moe_residual_connection.write_logit,
+                    retention_logit=layer.moe_residual_connection.retention_logit,
+                    max_forget=layer.moe_residual_connection.max_forget,
+                    r1_logit=nr1,
+                    w1=nw1,
+                    eps1=ne1,
+                    r2_logit=nr2,
+                    w2=nw2,
+                    eps2=ne2,
+                )
+            else:
+                if use_sp:
+                    if sp_fused_comm:
+                        if layer.is_mlp:
+                            branch_update = layer.mlp(
+                                in1,
+                                skip_all_reduce=True,
+                                sp_ag_group=tp_group,
+                                sp_rs_group=tp_group,
+                                sp_total_rows=num_tokens,
+                            )
+                        else:
+                            branch_update = layer.mixer(
+                                in1,
+                                forward_batch,
+                                skip_all_reduce=True,
+                                sp_ag_group=tp_group,
+                                sp_rs_group=tp_group,
+                                sp_total_rows=num_tokens,
+                            )
+                    else:
+                        if layer.is_mlp:
+                            branch_partial = layer.mlp(in1, skip_all_reduce=True)
+                        else:
+                            branch_partial = layer.mixer(
+                                in1, forward_batch, skip_all_reduce=True
+                            )
+                        branch_update = reduce_scatter_token_rows(
+                            branch_partial, group=tp_group
+                        )
+                else:
+                    if layer.is_mlp:
+                        branch_update = layer.mlp(in1)
+                    else:
+                        branch_update = layer.mixer(in1, forward_batch)
+                streams, in1, in2 = wide_residual_write_and_read_rmsnorm_triton(
+                    streams=streams,
+                    update=branch_update,
+                    num_streams=layer.residual_connection.num_streams,
+                    write_logit=layer.residual_connection.write_logit,
+                    retention_logit=layer.residual_connection.retention_logit,
+                    max_forget=layer.residual_connection.max_forget,
+                    r1_logit=nr1,
+                    w1=nw1,
+                    eps1=ne1,
+                    r2_logit=nr2,
+                    w2=nw2,
+                    eps2=ne2,
+                )
+            assert in1 is not None
+            if use_sp and i < last_idx:
+                if in2 is not None:
+                    if not sp_moe_input:
+                        in1 = all_gather_token_rows(
+                            in1, total_rows=num_tokens, group=tp_group
+                        )
+                    if not sp_fused_comm:
+                        in2 = all_gather_token_rows(
+                            in2, total_rows=num_tokens, group=tp_group
+                        )
+                elif not sp_fused_comm:
+                    in1 = all_gather_token_rows(
+                        in1, total_rows=num_tokens, group=tp_group
+                    )
+        if use_sp:
+            return all_gather_token_rows(in1, total_rows=num_tokens, group=tp_group)
+        return in1
+
     def get_input_embeddings(self) -> VocabParallelEmbedding:
         return self.embed_tokens
 
@@ -1784,6 +2573,21 @@ class NemotronShortcutTextModel(nn.Module):
         comm = self._prepare_ar_wide_residual_comm(input_embeds, forward_batch)
         if comm is not None:
             return self._forward_ar_fused(input_embeds, forward_batch, comm)
+        if (
+            self._use_cross_layer_wr
+            and input_embeds.is_cuda
+            and input_embeds.shape[0] > 0
+            and not forward_batch.forward_mode.is_idle()
+            and not is_dp_attention_enabled()
+        ):
+            use_sp = (
+                self._use_sp_prefill
+                and self._supports_sp_wide_residual
+                and input_embeds.shape[0] >= 256
+            )
+            return self._forward_cross_layer_wide_residual(
+                input_embeds, forward_batch, use_sp=use_sp
+            )
         streams = input_embeds.repeat(1, self.num_streams).to(self.residual_dtype)
         for layer in self.layers:
             streams = layer(streams, forward_batch)
