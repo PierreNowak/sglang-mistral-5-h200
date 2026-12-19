@@ -510,11 +510,18 @@ def run_sm90_mxfp4_xdec_moe(
         return torch.empty(
             (0, state.hidden_size), dtype=torch.bfloat16, device=x.device
         )
-    ids = topk_ids.to(torch.int32).contiguous()
-    tw = topk_weights.to(torch.float32)
+    ids = (
+        topk_ids
+        if topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()
+        else topk_ids.to(torch.int32).contiguous()
+    )
+    tw = (
+        topk_weights
+        if topk_weights.dtype == torch.float32 and topk_weights.is_contiguous()
+        else topk_weights.to(torch.float32).contiguous()
+    )
     if routed_scaling_factor is not None and float(routed_scaling_factor) != 1.0:
         tw = tw * float(routed_scaling_factor)
-    tw = tw.contiguous()
 
     out = torch.empty((M, state.hidden_size), dtype=torch.bfloat16, device=x.device)
     ws, ctr = _get_workspace(

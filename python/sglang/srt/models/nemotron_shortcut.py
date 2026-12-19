@@ -730,6 +730,11 @@ class NemotronShortcutMoE(nn.Module):
         self._use_fused_router = _sm90_fusion_enabled(
             envs.SGLANG_OPT_NEMOTRON_SHORTCUT_FUSED_ROUTER
         )
+        self._use_fused_ep_routing = self._use_fused_router and _sm90_fusion_enabled(
+            envs.SGLANG_OPT_NEMOTRON_SHORTCUT_FUSED_EP_ROUTING
+        )
+        self._bias_space = config.moe_router_bias_space
+        self._renormalize = config.num_experts_per_tok > 1
         self.topk = TopK(
             top_k=config.num_experts_per_tok,
             layer_id=layer_id,
@@ -760,6 +765,13 @@ class NemotronShortcutMoE(nn.Module):
         parallel = get_parallel()
         self.moe_latent_size = config.moe_latent_size
         self.top_k = config.num_experts_per_tok
+        self._ep_size = parallel.moe_ep_size
+        self._ep_rank = parallel.moe_ep_rank
+        self._num_local_routed = (
+            config.n_routed_experts // self._ep_size
+            if self._ep_size > 1
+            else config.n_routed_experts
+        )
         # Each rank's experts give a partial latent sum, reduced before fc2_norm.
         self.reduce_routed = parallel.tp_size > 1
         # The experts and shared expert span the whole TP group, so under
@@ -867,8 +879,11 @@ class NemotronShortcutMoE(nn.Module):
 
                 k_local = self.fc2_latent_proj.input_size_per_partition
                 start = self._fc2_tp_rank * k_local
+                x_slice = normed[:, start : start + k_local]
+                if x_slice.data_ptr() % 32 != 0:
+                    x_slice = x_slice.contiguous()
                 out_partial = tiny_gemm_bf16(
-                    normed[:, start : start + k_local].contiguous(),
+                    x_slice,
                     self.fc2_latent_proj.weight,
                 )
             else:
@@ -986,13 +1001,73 @@ class NemotronShortcutMoE(nn.Module):
         skip_final_all_reduce: bool = False,
     ) -> torch.Tensor:
         router_logits = self._run_router(routed_input)
-        topk_output = self.topk(routed_input, router_logits)
-        latent = _replicated_bf16_linear(
-            self.fc1_latent_proj,
-            routed_input,
-            max_tokens=self._tiny_fc1_latent_max_tokens,
+        xdec_state = (
+            self.experts.__dict__.get("sm90_mxfp4_xdec_state")
+            if self._use_fused_ep_routing and routed_input.is_cuda
+            else None
         )
-        routed = self.experts(latent, topk_output)
+        use_fused_ep_xdec = False
+        if (
+            xdec_state is not None
+            and not self.gather_tokens
+            and self.topk.topk_config.shared_experts.num_shared_topk_slots == 0
+        ):
+            from sglang.srt.layers.moe.topk import select_experts_hooks_enabled
+
+            if not select_experts_hooks_enabled(self.topk.topk_config):
+                num_token_non_padded, expert_location_dispatch_info = (
+                    self.topk.routing_inputs()
+                )
+                if expert_location_dispatch_info is None:
+                    use_fused_ep_xdec = True
+
+        if use_fused_ep_xdec:
+            from sglang.kernels.ops.moe.nemotron_shortcut_routing import (
+                nemotron_shortcut_sigmoid_topk_triton,
+            )
+            from sglang.kernels.ops.moe.sm90_mxfp4_w4a16_moe import (
+                run_sm90_mxfp4_xdec_moe,
+            )
+
+            ep_start = (
+                self._ep_rank * self._num_local_routed if self._ep_size > 1 else 0
+            )
+            ep_end = (
+                (self._ep_rank + 1) * self._num_local_routed
+                if self._ep_size > 1
+                else -1
+            )
+            topk_weights, topk_ids = nemotron_shortcut_sigmoid_topk_triton(
+                gating_output=router_logits,
+                topk=self.top_k,
+                renormalize=self._renormalize,
+                bias=self.gate.e_score_correction_bias,
+                bias_space=self._bias_space,
+                routed_scaling_factor=self.routed_scaling_factor,
+                ep_start=ep_start,
+                ep_end=ep_end,
+                num_token_non_padded=num_token_non_padded,
+            )
+            latent = _replicated_bf16_linear(
+                self.fc1_latent_proj,
+                routed_input,
+                max_tokens=self._tiny_fc1_latent_max_tokens,
+            )
+            routed = run_sm90_mxfp4_xdec_moe(
+                state=xdec_state,
+                hidden_states=latent,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                routed_scaling_factor=None,
+            )
+        else:
+            topk_output = self.topk(routed_input, router_logits)
+            latent = _replicated_bf16_linear(
+                self.fc1_latent_proj,
+                routed_input,
+                max_tokens=self._tiny_fc1_latent_max_tokens,
+            )
+            routed = self.experts(latent, topk_output)
         if self.reduce_routed:
             routed = tensor_model_parallel_all_reduce(routed)
         return self._run_fc2_and_shared(
