@@ -77,8 +77,11 @@ class SparseMqaForwardMetadata(msgspec.Struct, frozen=True):
     causal_slots: torch.Tensor | None = None
     mqa_schedules: tuple[torch.Tensor, ...] | None = None
     chunk_block_tables: tuple[torch.Tensor, ...] | None = None
+    chunk_pair_block_tables: tuple[torch.Tensor, ...] | None = None
     chunk_row_to_batch: tuple[torch.Tensor, ...] | None = None
     topk_v2_plans: tuple[torch.Tensor, ...] | None = None
+    mqa_group_n: int = 1
+    tp_row_slice: tuple[int, int] | None = None
     ws_kv_slots: torch.Tensor | None = None  # int32 [total_kv]
     ws_ks: torch.Tensor | None = None  # int32 [rows]
     ws_ke: torch.Tensor | None = None  # int32 [rows]
@@ -371,7 +374,9 @@ class SparseMqaAttnBackend(AttentionBackend):
         if max_ctx is not None:
             cropped = max(INDEX_PAGE, -(-max_ctx // INDEX_PAGE) * INDEX_PAGE)
             score_width = min(score_width, cropped)
+        from sglang.srt.distributed.parallel_state import get_attn_tp_group
         from sglang.srt.layers.attention.dsa.utils import (
+            _use_torch_mqa_logits,
             resolve_paged_mqa_logits_metadata_fn,
         )
 
@@ -380,6 +385,7 @@ class SparseMqaAttnBackend(AttentionBackend):
         metadata_fn = resolve_paged_mqa_logits_metadata_fn()
         schedules = []
         chunk_block_tables = []
+        chunk_pair_block_tables = []
         chunk_row_to_batch = []
         topk_v2_plans = []
         use_v2_paged = (
@@ -387,18 +393,58 @@ class SparseMqaAttnBackend(AttentionBackend):
             and 0 < self.index_topk <= 2048
             and score_width % 4 == 0
         )
+        draft_n = (
+            int(forward_batch.spec_info.draft_token_num)
+            if forward_batch.forward_mode.is_target_verify()
+            and forward_batch.spec_info is not None
+            and getattr(forward_batch.spec_info, "draft_token_num", 0) > 1
+            else 1
+        )
+        can_pair = (
+            (not _use_torch_mqa_logits()) and (draft_n >= 2) and (draft_n % 2 == 0)
+        )
+        tp_group = get_attn_tp_group()
+        tp_size = tp_group.world_size
+        tp_row_slice: tuple[int, int] | None = None
+        if tp_size > 1 and num_rows >= tp_size * 4 and num_rows % tp_size == 0:
+            local_rows = num_rows // tp_size
+            r0 = tp_group.rank_in_group * local_rows
+            r1 = r0 + local_rows
+            tp_row_slice = (r0, r1)
+        else:
+            r0, r1 = 0, num_rows
+        active_rows = r1 - r0
+        # Target-verify lays out each request's `draft_n` rows contiguously; when
+        # `draft_n`, `r0`, and `active_rows` are all even, every (2p, 2p+1) pair
+        # shares one request page_table row so DeepGEMM next_n=2 halves KV reads.
+        mqa_group_n = (
+            2 if (can_pair and (r0 % 2 == 0) and (active_rows % 2 == 0)) else 1
+        )
+        chunk_step = self.num_sms * mqa_group_n
         requests_i64 = rows.requests.to(torch.int64)
-        for start in range(0, num_rows, self.num_sms):
-            end = min(num_rows, start + self.num_sms)
+        for start in range(r0, r1, chunk_step):
+            end = min(r1, start + chunk_step)
             chunk_req = requests_i64[start:end]
             chunk_lens = rows.context_lens[start:end]
-            schedules.append(
-                metadata_fn(
-                    chunk_lens.view(-1, 1),
-                    INDEX_PAGE,
-                    self.num_sms,
+            if mqa_group_n == 2:
+                schedules.append(
+                    metadata_fn(
+                        chunk_lens.view(-1, 2),
+                        INDEX_PAGE,
+                        self.num_sms,
+                    )
                 )
-            )
+                chunk_pair_block_tables.append(
+                    page_table.index_select(0, chunk_req[0::2])
+                )
+            else:
+                schedules.append(
+                    metadata_fn(
+                        chunk_lens.view(-1, 1),
+                        INDEX_PAGE,
+                        self.num_sms,
+                    )
+                )
             chunk_block_tables.append(page_table.index_select(0, chunk_req))
             chunk_row_to_batch.append(req_pool_i32.index_select(0, chunk_req))
             if use_v2_paged:
@@ -411,8 +457,13 @@ class SparseMqaAttnBackend(AttentionBackend):
             topk_lens=topk_lens,
             mqa_schedules=tuple(schedules),
             chunk_block_tables=tuple(chunk_block_tables),
+            chunk_pair_block_tables=(
+                tuple(chunk_pair_block_tables) if mqa_group_n == 2 else None
+            ),
             chunk_row_to_batch=tuple(chunk_row_to_batch),
             topk_v2_plans=tuple(topk_v2_plans) if use_v2_paged else None,
+            mqa_group_n=mqa_group_n,
+            tp_row_slice=tp_row_slice,
         )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
@@ -814,8 +865,11 @@ class SparseMqaAttnBackend(AttentionBackend):
             score_width = metadata.score_width
             mqa_schedules = metadata.mqa_schedules
             chunk_block_tables = metadata.chunk_block_tables
+            chunk_pair_block_tables = metadata.chunk_pair_block_tables
             chunk_row_to_batch = metadata.chunk_row_to_batch
             topk_v2_plans = metadata.topk_v2_plans
+            mqa_group_n = metadata.mqa_group_n
+            tp_row_slice = metadata.tp_row_slice
         else:
             # Only the page column is gathered; top-k maps positions through the
             # pool's req_to_token rows in place.
@@ -827,29 +881,60 @@ class SparseMqaAttnBackend(AttentionBackend):
             score_width = self.score_width
             mqa_schedules = None
             chunk_block_tables = None
+            chunk_pair_block_tables = None
             chunk_row_to_batch = None
             topk_v2_plans = None
-        if num_rows <= self.num_sms:
+            mqa_group_n = 1
+            tp_row_slice = None
+
+        if tp_row_slice is not None:
+            r0, r1 = tp_row_slice
+            q_act = index_q[r0:r1]
+            w_act = index_weights[r0:r1]
+            reqs_act = rows.requests[r0:r1]
+            lens_act = rows.context_lens[r0:r1]
+        else:
+            q_act = index_q
+            w_act = index_weights
+            reqs_act = rows.requests
+            lens_act = rows.context_lens
+        active_rows = q_act.shape[0]
+        chunk_step = self.num_sms * mqa_group_n
+
+        def _maybe_all_gather(local_slots: torch.Tensor) -> torch.Tensor:
+            if tp_row_slice is None:
+                return local_slots
+            from sglang.srt.distributed.parallel_state import get_attn_tp_group
+
+            return get_attn_tp_group().all_gather(local_slots.contiguous(), dim=0)
+
+        if active_rows <= chunk_step:
             block_table = (
                 chunk_block_tables[0]
                 if chunk_block_tables is not None
-                else page_table[rows.requests]
+                else page_table[reqs_act]
+            )
+            score_bt = (
+                chunk_pair_block_tables[0]
+                if mqa_group_n == 2 and chunk_pair_block_tables is not None
+                else (block_table[0::2].contiguous() if mqa_group_n == 2 else block_table)
             )
             row_to_batch = (
                 chunk_row_to_batch[0]
                 if chunk_row_to_batch is not None
-                else req_pool_i32[rows.requests]
+                else req_pool_i32[reqs_act]
             )
             schedule = mqa_schedules[0] if mqa_schedules is not None else None
             scores = fp8_mqa_scores(
-                index_q,
-                index_weights,
+                q_act,
+                w_act,
                 index_keys,
-                block_table=block_table,
-                context_lens=rows.context_lens,
+                block_table=score_bt,
+                context_lens=lens_act,
                 score_width=score_width,
                 num_sms=self.num_sms,
                 schedule=schedule,
+                group_n=mqa_group_n,
             )
             if (
                 self._use_fast_topk
@@ -864,13 +949,15 @@ class SparseMqaAttnBackend(AttentionBackend):
                     topk_transform_paged_v2,
                 )
 
-                lens_nn = rows.context_lens.clamp(min=0)
+                lens_nn = lens_act.clamp(min=0)
                 plan = (
                     topk_v2_plans[0]
                     if topk_v2_plans is not None
                     else plan_topk_v2(lens_nn)
                 )
-                out = scores.new_empty((num_rows, self.index_topk), dtype=torch.int32)
+                out = scores.new_empty(
+                    (active_rows, self.index_topk), dtype=torch.int32
+                )
                 topk_transform_paged_v2(
                     scores,
                     lens_nn,
@@ -880,106 +967,93 @@ class SparseMqaAttnBackend(AttentionBackend):
                     plan,
                     deterministic=batch_invariant_or_deterministic(),
                 )
-                return out
-            return top_k_page_table_transform(
-                scores,
-                self.req_to_token,
-                rows.context_lens,
-                self.index_topk,
-                row_to_batch=row_to_batch,
-                dsa_graph_safe=True,
-            )
-        slots = torch.empty(
-            (num_rows, self.index_topk), dtype=torch.int32, device=index_q.device
-        )
-        # Batch multiple num_sms score chunks into a single top_k_page_table_transform
-        # launch when the combined score buffer fits within 256 MB (64M fp32 elems).
-        max_batch_rows = max(
-            self.num_sms,
-            (min(num_rows, 64_000_000 // max(score_width, 1)) // self.num_sms)
-            * self.num_sms,
-        )
-        if max_batch_rows > self.num_sms and self._use_fast_topk:
-            all_row_to_batch = (
-                torch.cat(chunk_row_to_batch, dim=0)
-                if chunk_row_to_batch is not None
-                else req_pool_i32[rows.requests]
-            )
-            chunk_idx = 0
-            for batch_start in range(0, num_rows, max_batch_rows):
-                batch_end = min(num_rows, batch_start + max_batch_rows)
-                score_parts = []
-                for start in range(batch_start, batch_end, self.num_sms):
-                    end = min(batch_end, start + self.num_sms)
-                    context_lens = rows.context_lens[start:end]
-                    schedule = (
-                        mqa_schedules[chunk_idx] if mqa_schedules is not None else None
-                    )
-                    block_table = (
-                        chunk_block_tables[chunk_idx]
-                        if chunk_block_tables is not None
-                        else page_table[rows.requests[start:end]]
-                    )
-                    score_parts.append(
-                        fp8_mqa_scores(
-                            index_q[start:end],
-                            index_weights[start:end],
-                            index_keys,
-                            block_table=block_table,
-                            context_lens=context_lens,
-                            score_width=score_width,
-                            num_sms=self.num_sms,
-                            schedule=schedule,
-                        )
-                    )
-                    chunk_idx += 1
-                batch_scores = (
-                    score_parts[0]
-                    if len(score_parts) == 1
-                    else torch.cat(score_parts, dim=0)
-                )
-                slots[batch_start:batch_end] = top_k_page_table_transform(
-                    batch_scores,
+                return _maybe_all_gather(out)
+            return _maybe_all_gather(
+                top_k_page_table_transform(
+                    scores,
                     self.req_to_token,
-                    rows.context_lens[batch_start:batch_end],
+                    lens_act,
                     self.index_topk,
-                    row_to_batch=all_row_to_batch[batch_start:batch_end],
+                    row_to_batch=row_to_batch,
                     dsa_graph_safe=True,
                 )
-            return slots
-        for chunk_idx, start in enumerate(range(0, num_rows, self.num_sms)):
-            end = min(num_rows, start + self.num_sms)
-            context_lens = rows.context_lens[start:end]
+            )
+        slots = torch.empty(
+            (active_rows, self.index_topk), dtype=torch.int32, device=index_q.device
+        )
+        # Multi-chunk fallback when active_rows > num_sms * mqa_group_n.
+        use_v2_multi = (
+            self._use_fast_topk
+            and self.token_to_kv_pool.page_size == INDEX_PAGE
+            and 0 < self.index_topk <= 2048
+            and score_width % 4 == 0
+        )
+        for chunk_idx, start in enumerate(range(0, active_rows, chunk_step)):
+            end = min(active_rows, start + chunk_step)
+            context_lens = lens_act[start:end]
             schedule = mqa_schedules[chunk_idx] if mqa_schedules is not None else None
             block_table = (
                 chunk_block_tables[chunk_idx]
                 if chunk_block_tables is not None
-                else page_table[rows.requests[start:end]]
+                else page_table[reqs_act[start:end]]
+            )
+            score_bt = (
+                chunk_pair_block_tables[chunk_idx]
+                if mqa_group_n == 2 and chunk_pair_block_tables is not None
+                else (block_table[0::2].contiguous() if mqa_group_n == 2 else block_table)
             )
             row_to_batch = (
                 chunk_row_to_batch[chunk_idx]
                 if chunk_row_to_batch is not None
-                else req_pool_i32[rows.requests[start:end]]
+                else req_pool_i32[reqs_act[start:end]]
             )
             scores = fp8_mqa_scores(
-                index_q[start:end],
-                index_weights[start:end],
+                q_act[start:end],
+                w_act[start:end],
                 index_keys,
-                block_table=block_table,
+                block_table=score_bt,
                 context_lens=context_lens,
                 score_width=score_width,
                 num_sms=self.num_sms,
                 schedule=schedule,
+                group_n=mqa_group_n,
             )
-            slots[start:end] = top_k_page_table_transform(
-                scores,
-                self.req_to_token,
-                context_lens,
-                self.index_topk,
-                row_to_batch=row_to_batch,
-                dsa_graph_safe=True,
-            )
-        return slots
+            if (
+                use_v2_multi
+                and scores.dtype == torch.float32
+                and scores.stride(1) == 1
+                and scores.stride(0) % 4 == 0
+            ):
+                from sglang.kernels.ops.attention.dsv4.topk import (
+                    plan_topk_v2,
+                    topk_transform_paged_v2,
+                )
+
+                lens_nn = context_lens.clamp(min=0)
+                plan = (
+                    topk_v2_plans[chunk_idx]
+                    if topk_v2_plans is not None
+                    else plan_topk_v2(lens_nn)
+                )
+                topk_transform_paged_v2(
+                    scores,
+                    lens_nn,
+                    block_table,
+                    slots[start:end],
+                    INDEX_PAGE,
+                    plan,
+                    deterministic=batch_invariant_or_deterministic(),
+                )
+            else:
+                slots[start:end] = top_k_page_table_transform(
+                    scores,
+                    self.req_to_token,
+                    context_lens,
+                    self.index_topk,
+                    row_to_batch=row_to_batch,
+                    dsa_graph_safe=True,
+                )
+        return _maybe_all_gather(slots)
 
 
 class SparseMqaMultiStepDraftBackend:
@@ -1069,24 +1143,35 @@ def fp8_mqa_scores(
     score_width: int,
     num_sms: int,
     schedule: torch.Tensor | None = None,
+    group_n: int = 1,
 ) -> torch.Tensor:
     """[rows, score_width] sum_h w_h relu(q_h . k) of E4M3 queries
     [rows, 32 or 64, 128] over the paged FP8 keys of each row's block_table;
     entries past a row's length are not meaningful. DeepGEMM schedules the
-    rows over num_sms SMs and takes at most one row per SM."""
+    groups over num_sms SMs and takes at most one group per SM; ``group_n=2``
+    pairs two consecutive draft tokens of the same request to halve index-KV
+    HBM traffic with bitwise-identical scores."""
     from sglang.srt.layers.attention.dsa.utils import (
         resolve_fp8_paged_mqa_logits_fn,
         resolve_paged_mqa_logits_metadata_fn,
     )
 
     num_rows = index_q.shape[0]
-    lens = context_lens.view(num_rows, 1)
+    if group_n == 2:
+        num_groups = num_rows // 2
+        lens = context_lens.contiguous().view(num_groups, 2)
+        q_arg = index_q.contiguous().view(
+            num_groups, 2, index_q.shape[1], index_q.shape[2]
+        )
+    else:
+        lens = context_lens.view(num_rows, 1)
+        q_arg = index_q.unsqueeze(1)
     if schedule is None:
         schedule = resolve_paged_mqa_logits_metadata_fn()(lens, INDEX_PAGE, num_sms)
     return resolve_fp8_paged_mqa_logits_fn()(
-        index_q.unsqueeze(1),
+        q_arg,
         index_keys.view(-1, INDEX_PAGE, 1, 132),
-        index_weights,
+        index_weights.contiguous(),
         lens,
         block_table,
         schedule,
