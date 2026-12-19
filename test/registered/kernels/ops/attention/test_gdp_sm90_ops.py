@@ -121,7 +121,7 @@ class TestGdpArenaZeroSeed(CustomTestCase):
                 return_value=True,
             ),
         ):
-            self.assertFalse(_arena_zero_seed_enabled(True))
+            self.assertFalse(_arena_zero_seed_enabled())
 
         with (
             patch(
@@ -133,7 +133,7 @@ class TestGdpArenaZeroSeed(CustomTestCase):
                 return_value=False,
             ),
         ):
-            self.assertFalse(_arena_zero_seed_enabled(True))
+            self.assertFalse(_arena_zero_seed_enabled())
 
         with (
             patch(
@@ -145,8 +145,7 @@ class TestGdpArenaZeroSeed(CustomTestCase):
                 return_value=False,
             ),
         ):
-            self.assertFalse(_arena_zero_seed_enabled(False))
-            self.assertTrue(_arena_zero_seed_enabled(True))
+            self.assertTrue(_arena_zero_seed_enabled())
 
 
 class TestGdpPrefillAndInProjOps(CustomTestCase):

@@ -186,12 +186,19 @@ def _seed_gdp_verify_states(
     flat[base] = ssm_states[slots_clamped]
 
 
-def _arena_zero_seed_enabled(verify_scratch_by_request_unit: bool) -> bool:
+def _arena_zero_seed_enabled() -> bool:
     return (
         bool(get_platform().is_sm90)
         and envs.SGLANG_OPT_GDP_ARENA_ZERO_SEED.get()
         and not batch_invariant_or_deterministic()
-        and bool(verify_scratch_by_request_unit)
+    )
+
+
+def _fused_conv_split_enabled() -> bool:
+    return (
+        bool(get_platform().is_sm90)
+        and envs.SGLANG_OPT_GDP_FUSED_CONV_SPLIT.get()
+        and not batch_invariant_or_deterministic()
     )
 
 
@@ -443,9 +450,8 @@ class GDPAttnBackend(MambaAttnBackendBase):
         self.track_plan: Optional[GDPTrackPlan] = None
         self._extend_cu_seqlens_cpu: Optional[torch.Tensor] = None
         self._verify_index_cache: Optional[tuple] = None
-        self._arena_zero_seed_enabled = _arena_zero_seed_enabled(
-            self.state_pool.verify_scratch_by_request_unit
-        )
+        self._arena_zero_seed_enabled = _arena_zero_seed_enabled()
+        self._fused_conv_split_enabled = _fused_conv_split_enabled()
         self._use_cpu_cu_seqlens = _cpu_cu_seqlens_enabled()
         self._use_fused_prefill_prep = (
             self.prefill_backend == "cake" and _fused_prefill_prep_enabled()
@@ -748,18 +754,58 @@ class GDPAttnBackend(MambaAttnBackendBase):
             batch,
             num_draft_tokens,
         )
-        mixed = causal_conv1d_update(
-            mixed_qkv.view(batch, num_draft_tokens, -1).transpose(1, 2),
-            layer_cache.conv[0],
-            layer.conv_weights,
-            layer.bias,
-            layer.activation,
-            conv_state_indices=cache_indices[:batch],
-            intermediate_conv_window=layer_cache.intermediate_conv_window[0],
-            intermediate_state_indices=scratch_rows[:batch],
-        )
-        mixed = mixed.transpose(1, 2).reshape(mixed_qkv.shape[0], -1)
-        query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
+        if self._fused_conv_split_enabled:
+            from sglang.kernels.ops.attention.gdp_conv_split import (
+                can_use_gdp_conv_split,
+                causal_conv1d_update_gdp_split,
+            )
+
+            if can_use_gdp_conv_split(
+                mixed_qkv,
+                layer.conv_weights,
+                layer.bias,
+                layer.activation,
+                layer_cache.intermediate_conv_window[0],
+            ):
+                query, key, value = causal_conv1d_update_gdp_split(
+                    mixed_qkv,
+                    layer_cache.conv[0],
+                    layer.conv_weights,
+                    conv_state_indices=cache_indices[:batch],
+                    intermediate_conv_window=layer_cache.intermediate_conv_window[0],
+                    intermediate_state_indices=scratch_rows[:batch],
+                    batch=batch,
+                    num_draft_tokens=num_draft_tokens,
+                    **self._layer_dims(layer),
+                )
+            else:
+                mixed = causal_conv1d_update(
+                    mixed_qkv.view(batch, num_draft_tokens, -1).transpose(1, 2),
+                    layer_cache.conv[0],
+                    layer.conv_weights,
+                    layer.bias,
+                    layer.activation,
+                    conv_state_indices=cache_indices[:batch],
+                    intermediate_conv_window=layer_cache.intermediate_conv_window[0],
+                    intermediate_state_indices=scratch_rows[:batch],
+                )
+                mixed = mixed.transpose(1, 2).reshape(mixed_qkv.shape[0], -1)
+                query, key, value = gdp_split_conv_output(
+                    mixed, **self._layer_dims(layer)
+                )
+        else:
+            mixed = causal_conv1d_update(
+                mixed_qkv.view(batch, num_draft_tokens, -1).transpose(1, 2),
+                layer_cache.conv[0],
+                layer.conv_weights,
+                layer.bias,
+                layer.activation,
+                conv_state_indices=cache_indices[:batch],
+                intermediate_conv_window=layer_cache.intermediate_conv_window[0],
+                intermediate_state_indices=scratch_rows[:batch],
+            )
+            mixed = mixed.transpose(1, 2).reshape(mixed_qkv.shape[0], -1)
+            query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
         return gdp_verify_flashinfer(
             layer=layer,
             query=query,
