@@ -152,6 +152,29 @@ def _replicated_bf16_linear(
     return out
 
 
+def _tp_bf16_linear_max_tokens(
+    linear: nn.Module,
+    *,
+    config: PretrainedConfig,
+    max_tokens_cap: int,
+) -> int:
+    """Precompute small-M ``tiny_gemm_bf16`` token cap for a TP-sharded BF16
+    Mistral 5 trunk linear on SM90; 0 when ineligible."""
+    if (
+        max_tokens_cap <= 0
+        or not is_mistral_large_5_text_config(config)
+        or not _sm90_fusion_enabled(envs.SGLANG_OPT_NEMOTRON_SHORTCUT_TINY_GEMM)
+        or not isinstance(linear.quant_method, UnquantizedLinearMethod)
+        or linear.bias is not None
+        or linear.weight.dtype != torch.bfloat16
+    ):
+        return 0
+    from sglang.kernels.ops.gemm.tiny_gemm import can_use_tiny_gemm
+
+    n, k = linear.weight.shape
+    return max_tokens_cap if can_use_tiny_gemm(n, k) else 0
+
+
 def clamped_relu2(
     x: torch.Tensor,
     clamp_value: float,
@@ -316,18 +339,50 @@ class NemotronShortcutMLP(nn.Module):
             ),
             prefix=add_prefix("down_proj", prefix),
         )
+        up_kn = self.up_proj.weight.shape[0] * self.up_proj.weight.shape[1]
+        up_cap = 32 if up_kn <= 6_000_000 else (16 if up_kn <= 11_000_000 else 0)
+        self._tiny_up_max_tokens = _tp_bf16_linear_max_tokens(
+            self.up_proj, config=config, max_tokens_cap=up_cap
+        )
+        down_kn = self.down_proj.weight.shape[0] * self.down_proj.weight.shape[1]
+        down_cap = 8 if down_kn <= 11_000_000 else 0
+        self._tiny_down_max_tokens = _tp_bf16_linear_max_tokens(
+            self.down_proj, config=config, max_tokens_cap=down_cap
+        )
+        parallel = get_parallel()
+        self._down_tp_size = (
+            parallel.attn_tp_size if parallel_group == "attn_tp" else parallel.tp_size
+        )
 
     def forward(
         self, x: torch.Tensor, *, skip_all_reduce: bool = False
     ) -> torch.Tensor:
-        x, _ = self.up_proj(x)
-        x, _ = self.down_proj(
-            clamped_relu2(
-                x, self.clamp_value, use_triton=self._use_triton_clamped_relu2
-            ),
-            skip_all_reduce=skip_all_reduce,
+        if (
+            self._tiny_up_max_tokens > 0
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and 0 < x.shape[0] <= self._tiny_up_max_tokens
+        ):
+            from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
+
+            x = tiny_gemm_bf16(x.contiguous(), self.up_proj.weight)
+        else:
+            x, _ = self.up_proj(x)
+        h = clamped_relu2(
+            x, self.clamp_value, use_triton=self._use_triton_clamped_relu2
         )
-        return x
+        if (
+            (skip_all_reduce or self._down_tp_size == 1)
+            and self._tiny_down_max_tokens > 0
+            and h.is_cuda
+            and h.dtype == torch.bfloat16
+            and 0 < h.shape[0] <= self._tiny_down_max_tokens
+        ):
+            from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
+
+            return tiny_gemm_bf16(h.contiguous(), self.down_proj.weight)
+        out, _ = self.down_proj(h, skip_all_reduce=skip_all_reduce)
+        return out
 
 
 class _Conv1dWeight(nn.Module):
@@ -393,6 +448,13 @@ class NemotronShortcutGDPMixer(nn.Module):
             use_dp_attention_reduce=is_dp_attention_enabled(),
             prefix=add_prefix("out_proj", prefix),
         )
+        out_kn = self.out_proj.weight.shape[0] * self.out_proj.weight.shape[1]
+        self._tiny_out_max_tokens = _tp_bf16_linear_max_tokens(
+            self.out_proj,
+            config=config,
+            max_tokens_cap=16 if out_kn <= 5_000_000 else 0,
+        )
+        self._out_tp_size = tp_size
         self.attn = RadixLinearAttention(
             layer_id=layer_id,
             num_q_heads=self.num_heads,
@@ -440,6 +502,16 @@ class NemotronShortcutGDPMixer(nn.Module):
         core = self.attn(forward_batch, mixed_qkv=mixed_vkq, a=a, b=b)
         core = core.reshape(-1, self.value_dim)
         core = self.norm(core, z)
+        if (
+            (skip_all_reduce or self._out_tp_size == 1)
+            and self._tiny_out_max_tokens > 0
+            and core.is_cuda
+            and core.dtype == torch.bfloat16
+            and 0 < core.shape[0] <= self._tiny_out_max_tokens
+        ):
+            from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
+
+            return tiny_gemm_bf16(core.contiguous(), self.out_proj.weight)
         out, _ = self.out_proj(core, skip_all_reduce=skip_all_reduce)
         return out
 
@@ -522,6 +594,13 @@ class NemotronShortcutAttention(nn.Module):
             use_dp_attention_reduce=is_dp_attention_enabled(),
             prefix=add_prefix("o_proj", prefix),
         )
+        o_n, o_k = self.o_proj.weight.shape
+        self._tiny_o_max_tokens = _tp_bf16_linear_max_tokens(
+            self.o_proj,
+            config=config,
+            max_tokens_cap=8 if (o_k >= 2048 and o_n * o_k <= 12_000_000) else 0,
+        )
+        self._o_tp_size = tp_size
         # The indexer picks each query's top-k keys: one-head query/key for
         # SDSA (sdsa_backend.py), multi-head FP8 queries with head weights for
         # Mistral 5's sparse MQA (sparse_mqa_backend.py).
@@ -559,6 +638,16 @@ class NemotronShortcutAttention(nn.Module):
             out = self.attn(q, k, v, forward_batch)
         else:
             out = self.attn(q, k, v, forward_batch, **self.indexer(hidden_states))
+        if (
+            (skip_all_reduce or self._o_tp_size == 1)
+            and self._tiny_o_max_tokens > 0
+            and out.is_cuda
+            and out.dtype == torch.bfloat16
+            and 0 < out.shape[0] <= self._tiny_o_max_tokens
+        ):
+            from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
+
+            return tiny_gemm_bf16(out.contiguous(), self.o_proj.weight)
         out, _ = self.o_proj(out, skip_all_reduce=skip_all_reduce)
         return out
 
@@ -809,17 +898,22 @@ class NemotronShortcutMoE(nn.Module):
                 reduce_results=False,
                 prefix=add_prefix("fc2_latent_proj", prefix),
             )
-            self._tiny_fc2_latent_max_tokens = (
-                _tiny_latent_gemm_max_tokens(*self.fc2_latent_proj.weight.shape)
-                if _sm90_fusion_enabled(envs.SGLANG_OPT_NEMOTRON_SHORTCUT_TINY_GEMM)
+            self._can_strided_fc2 = (
+                is_mistral_large_5_text_config(config)
                 and isinstance(
                     self.fc2_latent_proj.quant_method, UnquantizedLinearMethod
                 )
                 and self.fc2_latent_proj.bias is None
                 and self.fc2_latent_proj.weight.dtype == torch.bfloat16
+            )
+            self._tiny_fc2_latent_max_tokens = (
+                _tiny_latent_gemm_max_tokens(*self.fc2_latent_proj.weight.shape)
+                if _sm90_fusion_enabled(envs.SGLANG_OPT_NEMOTRON_SHORTCUT_TINY_GEMM)
+                and self._can_strided_fc2
                 else 0
             )
         else:
+            self._can_strided_fc2 = False
             self.fc2_latent_proj = ReplicatedLinear(
                 config.moe_latent_size,
                 config.hidden_size,
@@ -830,6 +924,23 @@ class NemotronShortcutMoE(nn.Module):
             self._tiny_fc2_latent_max_tokens = _replicated_bf16_max_tokens(
                 self.fc2_latent_proj
             )
+        self._use_fused_latent_ar_norm = (
+            is_mistral_large_5_text_config(config)
+            and _sm90_fusion_enabled(
+                envs.SGLANG_OPT_NEMOTRON_SHORTCUT_FUSED_LATENT_AR_NORM
+            )
+            and self.reduce_routed
+            and not self.gather_tokens
+            and config.moe_latent_size % 256 == 0
+        )
+        if self._use_fused_latent_ar_norm:
+            from sglang.srt.layers.communication import ar_fusion
+
+            self._latent_ar_cluster_size = ar_fusion.get_cluster_size(
+                config.moe_latent_size
+            )
+        else:
+            self._latent_ar_cluster_size = 0
         self._tiny_fc1_latent_max_tokens = _replicated_bf16_max_tokens(
             self.fc1_latent_proj
         )
@@ -867,28 +978,32 @@ class NemotronShortcutMoE(nn.Module):
         shared_input: torch.Tensor,
         *,
         skip_all_reduce: bool = False,
+        normed: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if routed.shape[0] == 0:
             return shared_input.new_empty((0, shared_input.shape[1]))
-        normed = self.fc2_norm(routed)
+        if normed is None:
+            normed = self.fc2_norm(routed)
         if self._use_row_parallel_fc2:
             if (
-                self._tiny_fc2_latent_max_tokens > 0
+                self._can_strided_fc2
                 and normed.is_cuda
                 and normed.dtype == torch.bfloat16
-                and 0 < normed.shape[0] <= self._tiny_fc2_latent_max_tokens
             ):
-                from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
-
                 k_local = self.fc2_latent_proj.input_size_per_partition
                 start = self._fc2_tp_rank * k_local
                 x_slice = normed[:, start : start + k_local]
-                if x_slice.data_ptr() % 32 != 0:
-                    x_slice = x_slice.contiguous()
-                out_partial = tiny_gemm_bf16(
-                    x_slice,
-                    self.fc2_latent_proj.weight,
-                )
+                if 0 < normed.shape[0] <= self._tiny_fc2_latent_max_tokens:
+                    from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
+
+                    if x_slice.data_ptr() % 32 != 0:
+                        x_slice = x_slice.contiguous()
+                    out_partial = tiny_gemm_bf16(
+                        x_slice,
+                        self.fc2_latent_proj.weight,
+                    )
+                else:
+                    out_partial = F.linear(x_slice, self.fc2_latent_proj.weight)
             else:
                 out_partial, _ = self.fc2_latent_proj(normed, skip_all_reduce=True)
             shared_partial = self.shared_experts(shared_input, skip_all_reduce=True)
@@ -970,12 +1085,14 @@ class NemotronShortcutMoE(nn.Module):
         forward_batch: ForwardBatch,
         *,
         skip_final_all_reduce: bool = False,
+        latent_ar_comm=None,
     ) -> torch.Tensor:
         if not self.gather_tokens:
             return self._forward(
                 routed_input,
                 shared_input,
                 skip_final_all_reduce=skip_final_all_reduce,
+                latent_ar_comm=latent_ar_comm,
             )
         if self._use_latent_dp_moe:
             return self._forward_latent_dp(
@@ -1002,6 +1119,7 @@ class NemotronShortcutMoE(nn.Module):
         shared_input: torch.Tensor,
         *,
         skip_final_all_reduce: bool = False,
+        latent_ar_comm=None,
     ) -> torch.Tensor:
         router_logits = self._run_router(routed_input)
         xdec_state = (
@@ -1071,10 +1189,32 @@ class NemotronShortcutMoE(nn.Module):
                 max_tokens=self._tiny_fc1_latent_max_tokens,
             )
             routed = self.experts(latent, topk_output)
+        normed = None
         if self.reduce_routed:
-            routed = tensor_model_parallel_all_reduce(routed)
+            if (
+                self._use_fused_latent_ar_norm
+                and latent_ar_comm is not None
+                and routed.is_cuda
+                and routed.dtype == torch.bfloat16
+                and 0 < routed.shape[0] <= _AR_WIDE_RESIDUAL_MAX_TOKENS
+            ):
+                from sglang.kernels.ops.communication.fused_all_reduce import push
+
+                normed = push.all_reduce_norm_prefix(
+                    latent_ar_comm,
+                    routed.contiguous(),
+                    self.fc2_norm.weight,
+                    self.fc2_norm.variance_epsilon,
+                    num_norm_rows=routed.shape[0],
+                    cluster_size=self._latent_ar_cluster_size,
+                )
+            else:
+                routed = tensor_model_parallel_all_reduce(routed)
         return self._run_fc2_and_shared(
-            routed, shared_input, skip_all_reduce=skip_final_all_reduce
+            routed,
+            shared_input,
+            skip_all_reduce=skip_final_all_reduce,
+            normed=normed,
         )
 
 
@@ -1580,7 +1720,11 @@ class NemotronShortcutTextModel(nn.Module):
                     inplace=True,
                 )
                 moe_partial = layer.moe(
-                    in1, shared_input, forward_batch, skip_final_all_reduce=True
+                    in1,
+                    shared_input,
+                    forward_batch,
+                    skip_final_all_reduce=True,
+                    latent_ar_comm=comm,
                 )
                 streams, in1, in2 = ar_fusion.all_reduce_wide_residual(
                     comm,
