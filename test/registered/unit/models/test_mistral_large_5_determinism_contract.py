@@ -309,6 +309,66 @@ class TestMistralLarge5DeterminismContract(CustomTestCase):
                         )._defers_checkpoint(req, 4, 4)
                     )
 
+    def test_opt_gdp_determinism_contract(self):
+        from sglang.kernels.ops.attention import gdp_verify_replay
+        from sglang.srt.layers.attention.linear import gdp_backend
+
+        gdp_gates = (
+            gdp_backend._arena_zero_seed_enabled,
+            gdp_backend._fused_conv_split_enabled,
+            gdp_backend._verify_vsplit_enabled,
+            gdp_backend._verify_replay_fold_enabled,
+            gdp_backend._cpu_cu_seqlens_enabled,
+            gdp_backend._fused_prefill_prep_enabled,
+        )
+        cuda_kwargs = dict(
+            device=torch.device("cuda", 0),
+            dtype=torch.bfloat16,
+            ssm_dtype=torch.float32,
+            head_k_dim=128,
+            head_v_dim=128,
+            max_steps=4,
+        )
+
+        with (
+            patch.object(
+                gdp_backend,
+                "get_platform",
+                return_value=SimpleNamespace(is_sm90=True),
+            ),
+            patch.object(gdp_verify_replay, "_get_device_major", return_value=9),
+        ):
+            with (
+                _deterministic_exec_context(),
+                envs.SGLANG_MISTRAL5_OPT_GDP.override(True),
+            ):
+                for fn in gdp_gates:
+                    self.assertTrue(fn(), fn.__name__)
+                self.assertTrue(gdp_verify_replay._use_sm90_gdp_cuda(**cuda_kwargs))
+
+            with (
+                _deterministic_exec_context(),
+                envs.SGLANG_MISTRAL5_OPT_GDP.override(False),
+            ):
+                for fn in gdp_gates:
+                    self.assertFalse(fn(), fn.__name__)
+                self.assertFalse(gdp_verify_replay._use_sm90_gdp_cuda(**cuda_kwargs))
+
+            for label, det_flag, rl_target in _DETERMINISTIC_CASES:
+                with (
+                    self.subTest(mode=label),
+                    _deterministic_exec_context(
+                        enable_deterministic_inference=det_flag,
+                        rl_on_policy_target=rl_target,
+                    ),
+                    envs.SGLANG_MISTRAL5_OPT_GDP.override(True),
+                ):
+                    for fn in gdp_gates:
+                        self.assertFalse(fn(), f"{fn.__name__} ({label})")
+                    self.assertFalse(
+                        gdp_verify_replay._use_sm90_gdp_cuda(**cuda_kwargs)
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
