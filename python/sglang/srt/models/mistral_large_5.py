@@ -60,7 +60,10 @@ from sglang.srt.models.nemotron_shortcut import (
     nemotron_shortcut_expert_params_mapping,
     warn_unloaded_params,
 )
-from sglang.srt.models.nemotron_shortcut_mtp import NemotronShortcutMTPLayer
+from sglang.srt.models.nemotron_shortcut_mtp import (
+    NemotronShortcutMTPLayer,
+    maybe_build_fp8_shadow_lm_head,
+)
 from sglang.srt.models.pixtral import (
     PATCH_MERGE,
     PatchMerger,
@@ -490,6 +493,7 @@ class MistralLarge5MTP(nn.Module):
         )
         # Adopted from the target in set_lm_head_from_target.
         self.lm_head: Optional[nn.Module] = None
+        self.draft_lm_head: Optional[nn.Module] = None
         self.logits_processor = LogitsProcessor(text_config)
 
     @torch.no_grad()
@@ -514,9 +518,8 @@ class MistralLarge5MTP(nn.Module):
         hidden_states = self.mtp(
             input_embeds, forward_batch.spec_info.hidden_states, forward_batch
         )
-        return self.logits_processor(
-            input_ids, hidden_states, self.lm_head, forward_batch
-        )
+        head = self.draft_lm_head if self.draft_lm_head is not None else self.lm_head
+        return self.logits_processor(input_ids, hidden_states, head, forward_batch)
 
     def get_embed_and_head(self):
         return self.embed_tokens.weight, None
@@ -528,6 +531,9 @@ class MistralLarge5MTP(nn.Module):
 
     def set_lm_head_from_target(self, target_lm_head: nn.Module) -> None:
         self.lm_head = target_lm_head
+        self.draft_lm_head = maybe_build_fp8_shadow_lm_head(
+            target_lm_head, existing=self.draft_lm_head
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
         params_dict = {

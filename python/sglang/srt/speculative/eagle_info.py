@@ -34,6 +34,10 @@ class EagleVerifyInput(SpecInput):
     # Stacked per-step draft proposal distribution q, shape (bs, num_steps,
     # vocab); only set under rejection sampling. Consumed by the verify kernel.
     draft_probs: torch.Tensor = None
+    # Explicit layout marker for draft_probs ("packed_shard" when sharded draft packs
+    # local shard logits + 4 stats floats per step; None for full-vocab probs).
+    draft_probs_layout: Optional[str] = None
+    draft_probs_v_pad: int = 0
     prepared_out_cache_loc: Optional[torch.Tensor] = None
     prepared_mrope_positions: Optional[torch.Tensor] = None
     # The iteration's plan when the draft planned the verify window
@@ -179,6 +183,8 @@ class EagleDraftInput(SpecInput):
     # Draft proposal q from draft-extend, only set under rejection sampling:
     # (b, vocab) single-layer; (b, num_steps, vocab) multi-layer chain.
     draft_probs: torch.Tensor = None
+    draft_probs_layout: Optional[str] = None
+    draft_probs_v_pad: int = 0
     # shape: (b, hidden_size) - one hidden per req, consumed by `draft` forward.
     # None when the spec algorithm's draft doesn't read hidden_states
     # (e.g., STANDALONE — vanilla LLM draft).
@@ -302,6 +308,8 @@ class EagleDraftInput(SpecInput):
             self.topk_p = spec_info.topk_p
             self.topk_index = spec_info.topk_index
             self.draft_probs = spec_info.draft_probs
+            self.draft_probs_layout = spec_info.draft_probs_layout
+            self.draft_probs_v_pad = spec_info.draft_probs_v_pad
             self.dsa_topk_indices = spec_info.dsa_topk_indices
             return
         if len(spec_info.topk_index) == 0:
@@ -325,6 +333,14 @@ class EagleDraftInput(SpecInput):
         else:
             self.dsa_topk_indices = None
         if self.draft_probs is not None and spec_info.draft_probs is not None:
+            assert (
+                self.draft_probs_layout == spec_info.draft_probs_layout
+                and self.draft_probs_v_pad == spec_info.draft_probs_v_pad
+            ), (
+                f"Cannot merge mixed draft_probs layouts: "
+                f"({self.draft_probs_layout}, {self.draft_probs_v_pad}) vs "
+                f"({spec_info.draft_probs_layout}, {spec_info.draft_probs_v_pad})"
+            )
             self.draft_probs = torch.cat([self.draft_probs, spec_info.draft_probs])
 
 

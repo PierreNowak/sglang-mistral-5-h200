@@ -707,9 +707,11 @@ class LogitsProcessor(nn.Module):
         # lm_head itself: hidden -> this rank's vocab-shard logits, or None (SGLang's runs).
         self.verify_lm_head = None
         self.defer_plain_gather = envs.SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER.get()
+        from sglang.srt.configs.mistral_large_5 import is_mistral_large_5_config
+
+        self._is_mistral_large_5 = is_mistral_large_5_config(self.config)
         self._sharded_verify_eligible = (
-            _runtime_optimized_vocab_shards_enabled()
-            and self.do_tensor_parallel_all_gather
+            self.do_tensor_parallel_all_gather
             and not self.use_attn_tp_group
             and not self.do_tensor_parallel_all_gather_dp_attn
             and not self.use_tp_lm_head_all_to_all
@@ -721,7 +723,9 @@ class LogitsProcessor(nn.Module):
         # UNO, DSpark, and out-of-tree consumers otherwise retain the stock
         # full-vocabulary gather even when the runtime master switch is on.
         self.sharded_verify = False
+        self.sharded_draft = False
         self._sharded_verify_temperature_keys = False
+        self._sharded_verify_rejection_sampling = False
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )
@@ -746,11 +750,24 @@ class LogitsProcessor(nn.Module):
         self.rl_on_policy_target = get_exec().deterministic.rl_on_policy_target
         self.beam_trie_output_head: Optional[BeamTrieOutputHead] = None
 
+        logits_gatherer_enabled = (
+            self.do_tensor_parallel_all_gather and not self.use_attn_tp_group
+        )
+        if logits_gatherer_enabled and self._is_mistral_large_5:
+            from sglang.srt.layers.quantization.mxfp8_input import (
+                batch_invariant_or_deterministic,
+            )
+
+            opt_sparse_mqa = getattr(envs, "SGLANG_MISTRAL5_OPT_SPARSE_MQA", None)
+            if (
+                opt_sparse_mqa is not None and not opt_sparse_mqa.get()
+            ) or batch_invariant_or_deterministic():
+                logits_gatherer_enabled = False
         self._logits_gatherer = triton_symm_mem_ag.MultimemAllGatherer(
             max_tokens=triton_symm_mem_ag.recommended_max_tokens(
                 include_prefill=False, floor=128
             ),
-            enabled=self.do_tensor_parallel_all_gather and not self.use_attn_tp_group,
+            enabled=logits_gatherer_enabled,
             skip_entry_sync=True,
         )
 
@@ -768,14 +785,55 @@ class LogitsProcessor(nn.Module):
             self.vocab_size, chunking_group=chunking_group
         )
 
-    def enable_sharded_verify(self, *, temperature_keys: bool = False) -> None:
+    def enable_sharded_verify(
+        self, *, temperature_keys: bool = False, rejection_sampling: bool = False
+    ) -> None:
         """Opt in a verify consumer that understands vocab-shard outputs.
 
         temperature_keys: the bound local key policy may serve temperature rows;
         the stock policy serves greedy rows only.
+        rejection_sampling: exact vocab-parallel Leviathan rejection sampling
+        (T >= 0, min_p >= 0, mixed greedy) consumes vocab shards directly.
         """
-        self.sharded_verify = self._sharded_verify_eligible
-        self._sharded_verify_temperature_keys = temperature_keys
+        from sglang.srt.layers.quantization.mxfp8_input import (
+            batch_invariant_or_deterministic,
+        )
+
+        is_m5 = getattr(self, "_is_mistral_large_5", False)
+        master_enabled = _runtime_optimized_vocab_shards_enabled()
+        if is_m5 and not envs.SGLANG_MISTRAL5_OPT_SPEC_SAMPLING.get():
+            master_enabled = False
+        rej_enabled = (
+            rejection_sampling
+            and is_m5
+            and envs.SGLANG_MISTRAL5_OPT_SPEC_SAMPLING.get()
+            and not batch_invariant_or_deterministic()
+        )
+        self.sharded_verify = self._sharded_verify_eligible and (
+            master_enabled or rej_enabled
+        )
+        self._sharded_verify_temperature_keys = (
+            temperature_keys and self._sharded_verify_eligible and master_enabled
+        )
+        self._sharded_verify_rejection_sampling = (
+            self._sharded_verify_eligible and rej_enabled
+        )
+
+    def enable_sharded_draft(self, *, enabled: bool = True) -> bool:
+        """Opt a draft model's LogitsProcessor into keeping logits as TP vocab shards."""
+        from sglang.srt.layers.quantization.mxfp8_input import (
+            batch_invariant_or_deterministic,
+        )
+
+        self.sharded_draft = (
+            bool(enabled)
+            and self._sharded_verify_eligible
+            and getattr(self, "_is_mistral_large_5", False)
+            and self.final_logit_softcapping is None
+            and envs.SGLANG_MISTRAL5_OPT_SPEC_SAMPLING.get()
+            and not batch_invariant_or_deterministic()
+        )
+        return self.sharded_draft
 
     def verify_uses_vocab_shards(self, forward_batch: ForwardBatch) -> bool:
         """Whether this target verify keeps its logits as vocabulary shards.
@@ -796,10 +854,15 @@ class LogitsProcessor(nn.Module):
         return sampling_allows_vocab_shards(
             info.facts,
             return_logprob=forward_batch.return_logprob,
-            # request seeds stay on stock seeded sampling
+            # request seeds stay on stock seeded sampling unless handled by
+            # counter-based vocab-parallel rejection sampling
             has_local_keys=self._sharded_verify_temperature_keys
             and not info.facts.seeded,
-        ) and spec_allows_vocab_shards(get_spec())
+            allow_rejection_sampling=self._sharded_verify_rejection_sampling,
+        ) and spec_allows_vocab_shards(
+            get_spec(),
+            allow_rejection_sampling=self._sharded_verify_rejection_sampling,
+        )
 
     def _batch_vocab_shards(self, forward_batch: ForwardBatch) -> bool:
         if not self.sharded_verify:
@@ -959,11 +1022,19 @@ class LogitsProcessor(nn.Module):
 
         if not logits_metadata.extend_return_logprob:
             vocab_shard = self._verify_vocab_shard(lm_head, logits_metadata)
+            if vocab_shard is None:
+                vocab_shard = self._draft_vocab_shard(lm_head, logits_metadata)
             if vocab_shard is not None:
+                shard_logits = self._get_shard_logits(
+                    pruned_states, lm_head, logits_metadata
+                )
+                sampled_shard = (
+                    shard_logits[sample_indices]
+                    if sample_indices is not None
+                    else shard_logits
+                )
                 return LogitsProcessorOutput(
-                    next_token_logits=self._get_shard_logits(
-                        pruned_states, lm_head, logits_metadata
-                    ),
+                    next_token_logits=sampled_shard,
                     next_token_logits_layout=LogitsLayout(
                         kind="vocab",
                         group="tp",
@@ -1059,6 +1130,31 @@ class LogitsProcessor(nn.Module):
             vocab_size=self.vocab_size,
         )
 
+    def _draft_vocab_shard(
+        self, lm_head: VocabParallelEmbedding, logits_metadata: LogitsMetadata
+    ):
+        """The VocabShard a sharded draft runner keeps its logits in, or None for full gather."""
+        if not (
+            self.sharded_draft
+            and not self.defer_verify_gather
+            and self.final_logit_softcapping is None
+            and not logits_metadata.forward_mode.is_idle()
+            and (
+                isinstance(lm_head, VocabParallelEmbedding)
+                or hasattr(lm_head, "shard_indices")
+            )
+            and lm_head.shard_indices.num_added_elements_padded == 0
+        ):
+            return None
+        indices = lm_head.shard_indices
+        start = indices.org_vocab_start_index
+        valid = self._shard_valid_width(start, indices.num_org_elements)
+        return VocabSlice(
+            start=start,
+            valid=valid,
+            vocab_size=self.vocab_size,
+        )
+
     def _get_shard_logits(
         self,
         hidden_states: torch.Tensor,
@@ -1083,6 +1179,8 @@ class LogitsProcessor(nn.Module):
             or not backing.is_contiguous()
             or backing.device != hidden_states.device
             or not hasattr(lm_head, "weight")
+            or lm_head.weight.dtype
+            not in (torch.bfloat16, torch.float16, torch.float32)
         ):
             return None
         output_dtype = (

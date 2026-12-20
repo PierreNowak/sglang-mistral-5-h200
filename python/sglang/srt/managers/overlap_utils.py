@@ -207,6 +207,8 @@ class RelayPayload:
     topk_index: Optional[torch.Tensor] = None
     hidden_states: Optional[torch.Tensor] = None
     draft_probs: Optional[torch.Tensor] = None
+    draft_probs_layout: Optional[str] = None
+    draft_probs_v_pad: int = 0
     dsa_topk_indices: Optional[torch.Tensor] = None
     # ngram delays the draft extend (ngram update)
     accept_tokens: Optional[torch.Tensor] = None
@@ -230,6 +232,8 @@ class RelayPayload:
             topk_index=draft_input.topk_index,
             hidden_states=draft_input.hidden_states,
             draft_probs=getattr(draft_input, "draft_probs", None),
+            draft_probs_layout=getattr(draft_input, "draft_probs_layout", None),
+            draft_probs_v_pad=getattr(draft_input, "draft_probs_v_pad", 0),
             dsa_topk_indices=draft_input.dsa_topk_indices,
         )
 
@@ -380,6 +384,8 @@ class FutureMap:
         self.topk_index_buf = None
         self.hidden_states_buf = None
         self.draft_probs_buf = None
+        self.draft_probs_layout: Optional[str] = None
+        self.draft_probs_v_pad: int = 0
         self.dsa_topk_indices_buf = None
 
         # ngram-only relay bufs
@@ -520,6 +526,17 @@ class FutureMap:
                 dtype=draft_probs0.dtype,
                 device=self.device,
             )
+            self.draft_probs_layout = payload.draft_probs_layout
+            self.draft_probs_v_pad = payload.draft_probs_v_pad
+        elif payload.draft_probs is not None:
+            assert self.draft_probs_layout == payload.draft_probs_layout, (
+                f"FutureMap draft_probs_layout mismatch: {self.draft_probs_layout!r} "
+                f"vs {payload.draft_probs_layout!r}"
+            )
+            assert self.draft_probs_v_pad == payload.draft_probs_v_pad, (
+                f"FutureMap draft_probs_v_pad mismatch: {self.draft_probs_v_pad} "
+                f"vs {payload.draft_probs_v_pad}"
+            )
 
     def _maybe_init_dsa_topk_indices_buf(self, payload: RelayPayload) -> None:
         if self.dsa_topk_indices_buf is not None or payload.dsa_topk_indices is None:
@@ -645,6 +662,8 @@ class FutureMap:
             # checking the empty draft_input would silently drop them.
             if self.draft_probs_buf is not None:
                 draft_input.draft_probs = self.draft_probs_buf[indices]
+                draft_input.draft_probs_layout = self.draft_probs_layout
+                draft_input.draft_probs_v_pad = self.draft_probs_v_pad
         else:
             draft_input.bonus_tokens = self._take_bonus_tokens(indices)
         if self.need_hidden_states and not self.need_topk:

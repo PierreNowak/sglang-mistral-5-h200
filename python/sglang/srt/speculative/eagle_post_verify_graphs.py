@@ -142,16 +142,20 @@ class EaglePostVerifyGraphs:
         info = batch.sampling_info
         logits_layout = logits_output.next_token_logits_layout
         is_vocab_sharded = logits_layout is not None and logits_layout.kind == "vocab"
+        bs = len(batch.seq_lens)
         if (
             not can_run_cuda_graph
+            or (bs not in (1, 2, 4, 8, 16, 32, 64) and (bs % 16 != 0))
             or batch.forward_mode.is_idle()
             or verify_input.topk != 1
             or batch.hisparse_coordinator is not None
-            or verify_input.draft_probs is not None
+            or (
+                verify_input.draft_probs is not None
+                and not verify_input.draft_probs.is_contiguous()
+            )
             or info.facts.edits_logits
-            # the replayed sampling info carries no seeds and no min-p
+            # the replayed sampling info carries no seeds
             or info.facts.seeded
-            or info.facts.need_min_p
             # compute_spec_logprobs reads the gathered logits off logits_output
             or (batch.return_logprob and is_vocab_sharded)
         ):
@@ -161,6 +165,7 @@ class EaglePostVerifyGraphs:
             bool(info.facts.all_greedy),
             bool(info.facts.need_top_k),
             bool(info.facts.need_top_p),
+            bool(info.facts.need_min_p),
             max_top_k,
             SIMULATE_ACC_LEN > 0,
             batch.mamba_track_indices is not None,
@@ -170,6 +175,11 @@ class EaglePostVerifyGraphs:
             logits_output.next_token_logits.data_ptr(),
             # shards borrow the full logits storage, so the pointer alone is ambiguous
             is_vocab_sharded,
+            verify_input.draft_probs.data_ptr()
+            if verify_input.draft_probs is not None
+            else 0,
+            getattr(verify_input, "draft_probs_layout", None),
+            getattr(verify_input, "draft_probs_v_pad", 0),
         )
 
     def _make_slot(
@@ -194,12 +204,16 @@ class EaglePostVerifyGraphs:
                 all_greedy=info.facts.all_greedy,
                 need_top_k=info.facts.need_top_k,
                 need_top_p=info.facts.need_top_p,
+                need_min_p=info.facts.need_min_p,
             ),
             max_top_k=max_top_k,
             unused_sampling_tensor=torch.empty(0, device=batch.device),
             return_logprob=bool(batch.return_logprob),
             logits=logits_output.next_token_logits,
             logits_layout=logits_output.next_token_logits_layout,
+            draft_probs=verify_input.draft_probs,
+            draft_probs_layout=getattr(verify_input, "draft_probs_layout", None),
+            draft_probs_v_pad=getattr(verify_input, "draft_probs_v_pad", 0),
             staged=staged,
             device=batch.device,
             forward_mode=batch.forward_mode,
@@ -208,6 +222,14 @@ class EaglePostVerifyGraphs:
                 mamba_track_grid(batch.tree_cache.page_size)
                 if batch.mamba_track_indices is not None
                 else 0
+            ),
+            hf_config=(
+                getattr(
+                    getattr(self._target_worker, "model_config", None),
+                    "hf_config",
+                    None,
+                )
+                or getattr(getattr(batch, "model_config", None), "hf_config", None)
             ),
         )
 
@@ -285,7 +307,7 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
         temperatures=staged.get("temperatures", unused),
         top_ks=staged.get("top_ks", unused),
         top_ps=staged.get("top_ps", unused),
-        min_ps=unused,
+        min_ps=staged.get("min_ps", unused),
     )
     verify_view = SimpleNamespace(
         draft_token=staged["draft_tokens"],
@@ -295,7 +317,9 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
         retrieve_next_token=staged["retrieve_next_token"],
         retrieve_next_sibling=staged["retrieve_next_sibling"],
         tree_topk=1,
-        draft_probs=None,
+        draft_probs=slot.draft_probs,
+        draft_probs_layout=slot.draft_probs_layout,
+        draft_probs_v_pad=slot.draft_probs_v_pad,
         custom_mask=None,
         positions=None,
     )
@@ -321,6 +345,7 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
         simulated_acc_len=staged.get("sim_accept_len"),
         sparse_bonus_argmax=slot.max_top_k is not None,
         local_keys=local_keys,
+        hf_config=getattr(slot, "hf_config", None),
     )
 
 
@@ -542,6 +567,8 @@ def _post_verify_inputs(
         inputs.update(
             temperatures=info.temperatures, top_ks=info.top_ks, top_ps=info.top_ps
         )
+        if info.facts.need_min_p and info.min_ps is not None:
+            inputs["min_ps"] = info.min_ps
     if batch.mamba_track_indices is not None:
         inputs["track_indices"] = batch.mamba_track_indices
     if state_slots is not None:
