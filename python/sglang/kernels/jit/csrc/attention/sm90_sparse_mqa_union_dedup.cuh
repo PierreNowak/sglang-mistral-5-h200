@@ -196,19 +196,15 @@ inline void run_union_bitmap_g16(
   const int n_u4 = (n_words + 3) >> 2;
   const int smem_bytes = n_u4 * 16;
 
-  cudaStream_t stream = static_cast<cudaStream_t>(
-      TVMFFIEnvGetStream(indices.device().device_type, indices.device().device_id));
+  cudaStream_t stream =
+      static_cast<cudaStream_t>(TVMFFIEnvGetStream(indices.device().device_type, indices.device().device_id));
   static int s_configured_smem = 0;
   if (smem_bytes > s_configured_smem) {
-    cudaFuncSetAttribute(
-        union_bitmap_g16_kernel,
-        cudaFuncAttributeMaxDynamicSharedMemorySize,
-        smem_bytes);
+    cudaFuncSetAttribute(union_bitmap_g16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
     s_configured_smem = smem_bytes;
   }
 
-  const int32_t* tl_ptr =
-      has_topk_lens ? static_cast<const int32_t*>(topk_lens.data_ptr()) : nullptr;
+  const int32_t* tl_ptr = has_topk_lens ? static_cast<const int32_t*>(topk_lens.data_ptr()) : nullptr;
   union_bitmap_g16_kernel<<<NG, 1024, smem_bytes, stream>>>(
       static_cast<const int32_t*>(indices.data_ptr()),
       tl_ptr,

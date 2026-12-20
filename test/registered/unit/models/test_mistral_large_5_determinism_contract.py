@@ -325,7 +325,11 @@ class TestMistralLarge5DeterminismContract(CustomTestCase):
         from sglang.srt.layers.attention import sparse_mqa_backend
         from sglang.srt.mem_cache import sparse_mqa_kv_pool
 
-        backend_stub = object.__new__(sparse_mqa_backend.SparseMqaAttnBackend)
+        class _StubSparseMqaBackend(sparse_mqa_backend.SparseMqaAttnBackend):
+            def __init__(self):
+                pass
+
+        backend_stub = _StubSparseMqaBackend()
         fake_tp_group = SimpleNamespace(cpu_group=object())
 
         with (
