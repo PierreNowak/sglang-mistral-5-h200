@@ -2943,6 +2943,10 @@ class Envs:
     # PR 1: SM90 model infra (MXFP8 exact W8A16, tiny_gemm, breakable prefill CG,
     #       draft_extend CG, CUDA graph push-flush, Mamba prompt-end checkpoint).
     SGLANG_MISTRAL5_OPT_INFRA = EnvBool(True)
+    # PR 3: SM90 GDP kernels & overlap (CUDA intra prefill, fused prep/conv/in_proj,
+    #       cu_seqlens_cpu, Verify Replay v2 / WY-TC / Auto-PDL / V-split / Arena,
+    #       SP A2A out_proj, chunk_h-first GDP-MoE prefill overlap).
+    SGLANG_MISTRAL5_OPT_GDP = EnvBool(True)
 
     # ===================================================================
     # Symmetric memory

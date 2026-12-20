@@ -27,6 +27,7 @@ from collections.abc import Iterable
 from typing import List, Optional
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
@@ -240,6 +241,49 @@ class NemotronShortcutWideResidualConnection(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+def _sp_a2a_full_k_linear(
+    x: torch.Tensor,
+    full_weight: torch.Tensor,
+    *,
+    group,
+) -> torch.Tensor:
+    """Input-side All-to-All + full-K BF16 GEMM for SP prefill RowParallelLinear.
+
+    When ``K_local < H / 2`` (e.g. Flash GDP ``out_proj``: ``K_local=640`` vs
+    ``H=5632``), exchanging ``[T, K_local]`` via ``all_to_all_single`` moves
+    ``H / K_local`` (8.8x) fewer bytes than an output ``reduce_scatter`` on
+    ``[T, H]``, while running the exact same FLOPs with full-K FP32 accumulation.
+    Matches ``reduce_scatter_token_rows`` padding when ``T % world_size != 0``.
+    """
+    world_size = int(group.world_size)
+    t_rows, k_local = x.shape
+    if k_local * world_size != full_weight.shape[1]:
+        raise ValueError(
+            f"SP A2A K mismatch: k_local ({k_local}) * world_size ({world_size}) "
+            f"!= full_weight.shape[1] ({full_weight.shape[1]})"
+        )
+    rem = t_rows % world_size
+    if rem != 0:
+        x_in = F.pad(x, (0, 0, 0, world_size - rem)).contiguous()
+        padded_rows = t_rows + (world_size - rem)
+    else:
+        x_in = x.contiguous()
+        padded_rows = t_rows
+    t_local = padded_rows // world_size
+    recv = x_in.new_empty((world_size, t_local, k_local))
+    pynccl = getattr(group, "pynccl_comm", None)
+    if pynccl is not None and not getattr(pynccl, "disabled", False):
+        pynccl.all_to_all_single(recv.view(-1), x_in.view(-1))
+    else:
+        pg = group.device_group if hasattr(group, "device_group") else group
+        dist.all_to_all_single(recv.view(-1), x_in.view(-1), group=pg)
+    x_full = recv.permute(1, 0, 2).contiguous().view(t_local, world_size * k_local)
+    return F.linear(x_full, full_weight)
+
+
+_SP_A2A_WARMED_GROUPS: set[int] = set()
+
+
 class NemotronShortcutMLP(nn.Module):
     def __init__(
         self,
@@ -326,6 +370,8 @@ class _Conv1dWeight(nn.Module):
 
 
 class NemotronShortcutGDPMixer(nn.Module):
+    _is_mistral_large_5: bool = False
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -334,6 +380,7 @@ class NemotronShortcutGDPMixer(nn.Module):
         prefix: str,
     ):
         super().__init__()
+        self._is_mistral_large_5 = is_mistral_large_5_text_config(config)
         n = config.gdp_num_householder
         tp_size = get_parallel().attn_tp_size
         # This rank's heads; every per-head block of in_proj and conv1d is
@@ -342,6 +389,9 @@ class NemotronShortcutGDPMixer(nn.Module):
         self.value_dim = gdp_value_dim(config) // tp_size
         self.conv_dim = gdp_conv_dim(config) // tp_size
         self.g_clamp_value = config.gdp_g_clamp_value
+        self._use_fused_in_proj_split = _sm90_fusion_enabled(
+            envs.SGLANG_MISTRAL5_OPT_GDP, config=config
+        )
         # in_proj rows: [z, V_0..V_{n-1}, K_0..K_{n-1}, Q, b_0..b_{n-1}, a].
         self.split_sizes = [
             self.value_dim,
@@ -384,6 +434,9 @@ class NemotronShortcutGDPMixer(nn.Module):
             max_tokens_cap=16 if out_kn <= 5_000_000 else 0,
         )
         self._out_tp_size = tp_size
+        self._out_proj_full_weight: torch.Tensor | None = None
+        self._out_proj_tp_group = None
+        self._out_proj_a2a_min_rows = 2048
         self.attn = RadixLinearAttention(
             layer_id=layer_id,
             num_q_heads=self.num_heads,
@@ -398,17 +451,155 @@ class NemotronShortcutGDPMixer(nn.Module):
             A_log=self.A_log,
             dt_bias=self.dt_bias,
         )
+        self.attn.g_clamp_value = self.g_clamp_value
+
+    def finalize(self) -> None:
+        """Assemble full-K BF16 weight for input-side SP All-to-All on narrow out_proj."""
+        opt_dist = getattr(envs, "SGLANG_MISTRAL5_OPT_DIST", None)
+        if (
+            not self._is_mistral_large_5
+            or not get_platform().is_sm90
+            or opt_dist is None
+            or not opt_dist.get()
+            or not envs.SGLANG_MISTRAL5_OPT_GDP.get()
+            or self._out_tp_size <= 1
+            or is_dp_attention_enabled()
+            or batch_invariant_or_deterministic()
+            or not isinstance(self.out_proj, RowParallelLinear)
+            or getattr(self.out_proj, "bias", None) is not None
+        ):
+            self._out_proj_full_weight = None
+            self._out_proj_tp_group = None
+            return
+        w = getattr(self.out_proj, "weight", None)
+        if (
+            w is None
+            or not w.is_cuda
+            or w.dtype != torch.bfloat16
+            or w.ndim != 2
+            or w.shape[1] * 2 >= w.shape[0]
+        ):
+            self._out_proj_full_weight = None
+            self._out_proj_tp_group = None
+            return
+
+        tp_group = get_parallel().attn_tp_group
+        world_size = int(tp_group.world_size)
+        if world_size <= 1:
+            self._out_proj_full_weight = None
+            self._out_proj_tp_group = None
+            return
+        h_dim, k_local = w.shape
+        gathered = w.new_empty((world_size, h_dim, k_local))
+        w_c = w.detach().contiguous()
+        if hasattr(tp_group, "all_gather_into_tensor"):
+            tp_group.all_gather_into_tensor(gathered.view(-1), w_c.view(-1))
+        else:
+            dist.all_gather_into_tensor(
+                gathered.view(-1), w_c.view(-1), group=tp_group.device_group
+            )
+        assembled = (
+            gathered.permute(1, 0, 2).contiguous().view(h_dim, world_size * k_local)
+        )
+        if (
+            self._out_proj_full_weight is not None
+            and self._out_proj_full_weight.shape == assembled.shape
+            and self._out_proj_full_weight.dtype == assembled.dtype
+            and self._out_proj_full_weight.device == assembled.device
+        ):
+            self._out_proj_full_weight.copy_(assembled)
+        else:
+            self._out_proj_full_weight = assembled
+        self._out_proj_tp_group = tp_group
+        # Warm the active A2A communicator (pynccl if enabled, else torch.distributed)
+        # once per process group before first SP prefill.
+        pynccl = getattr(tp_group, "pynccl_comm", None)
+        if pynccl is not None and not getattr(pynccl, "disabled", False):
+            pg_key = id(pynccl)
+            if pg_key not in _SP_A2A_WARMED_GROUPS:
+                dummy_in = w.new_zeros((world_size,))
+                dummy_out = w.new_empty((world_size,))
+                pynccl.all_to_all_single(dummy_out, dummy_in)
+                _SP_A2A_WARMED_GROUPS.add(pg_key)
+        else:
+            pg = tp_group.device_group
+            pg_key = id(pg)
+            if pg_key not in _SP_A2A_WARMED_GROUPS:
+                dummy_in = w.new_zeros((world_size,))
+                dummy_out = w.new_empty((world_size,))
+                dist.all_to_all_single(dummy_out, dummy_in, group=pg)
+                _SP_A2A_WARMED_GROUPS.add(pg_key)
 
     def forward(
-        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *,
+        overlap_packed: Optional[torch.Tensor] = None,
+        overlap_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         projected, _ = self.in_proj(hidden_states)
-        z, mixed_vkq, b, a = projected.split(self.split_sizes, dim=-1)
-        if self.g_clamp_value is not None:
-            a = self._clamp_decay_input(a)
-        core = self.attn(forward_batch, mixed_qkv=mixed_vkq.contiguous(), a=a, b=b)
+        if (
+            self._use_fused_in_proj_split
+            and projected.is_cuda
+            and projected.stride(-1) == 1
+            and (
+                (
+                    projected.shape[0] >= 64
+                    and forward_batch.forward_mode.is_extend_without_speculative()
+                )
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        ):
+            # Zero-copy column views on prefill and target verify: causal_conv1d,
+            # gdp_conv_split, gdp_verify_replay (fuses g_clamp_value in-register),
+            # gdp_gates_triton, and RMSNormGated all accept strided rows.
+            z, mixed_vkq, b, a = projected.split(self.split_sizes, dim=-1)
+            is_verify = forward_batch.forward_mode.is_target_verify()
+            self.attn._prefill_needs_decay_clamp = (
+                self.g_clamp_value is not None and not is_verify
+            )
+            self.attn._verify_needs_decay_clamp = (
+                self.g_clamp_value is not None and is_verify
+            )
+        elif self._use_fused_in_proj_split and projected.is_cuda:
+            from sglang.kernels.ops.attention.gdp_in_proj_split import (
+                gdp_split_in_proj_triton,
+            )
+
+            z, mixed_vkq, b, a = gdp_split_in_proj_triton(
+                projected,
+                value_dim=self.split_sizes[0],
+                conv_dim=self.split_sizes[1],
+                b_dim=self.split_sizes[2],
+                a_dim=self.split_sizes[3],
+                a_log=self.A_log,
+                dt_bias=self.dt_bias,
+                g_clamp_value=self.g_clamp_value,
+            )
+            self.attn._prefill_needs_decay_clamp = False
+            self.attn._verify_needs_decay_clamp = False
+        else:
+            z, mixed_vkq, b, a = projected.split(self.split_sizes, dim=-1)
+            if self.g_clamp_value is not None:
+                a = self._clamp_decay_input(a)
+            mixed_vkq = mixed_vkq.contiguous()
+            z = z.contiguous()
+            self.attn._prefill_needs_decay_clamp = False
+            self.attn._verify_needs_decay_clamp = False
+        if overlap_packed is not None and overlap_out is not None:
+            core = self.attn(
+                forward_batch,
+                mixed_qkv=mixed_vkq,
+                a=a,
+                b=b,
+                overlap_packed=overlap_packed,
+                overlap_out=overlap_out,
+            )
+        else:
+            core = self.attn(forward_batch, mixed_qkv=mixed_vkq, a=a, b=b)
         core = core.reshape(-1, self.value_dim)
-        core = self.norm(core, z.contiguous())
+        core = self.norm(core, z)
         if (
             self._out_tp_size == 1
             and self._tiny_out_max_tokens > 0
