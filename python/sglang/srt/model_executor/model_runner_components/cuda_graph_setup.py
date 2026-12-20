@@ -101,14 +101,24 @@ def has_hybrid_graph_handlers(
     moe_layers: list[Any],
     start_layer: int,
     end_layer: int,
+    layer_model: Any = None,
 ) -> bool:
-    """Accept pure MoE layers while rejecting gaps in the local decoder range."""
+    """Accept pure MoE/MLP layers while rejecting gaps in the local decoder range."""
+    raw_layers = (
+        getattr(layer_model, "layers", None) if layer_model is not None else None
+    )
     return (
         0 <= start_layer < end_layer
         and end_layer <= len(attention_layers)
         and end_layer <= len(moe_layers)
         and all(
-            attention_layers[i] is not None or moe_layers[i] is not None
+            attention_layers[i] is not None
+            or moe_layers[i] is not None
+            or (
+                raw_layers is not None
+                and i < len(raw_layers)
+                and getattr(raw_layers[i], "is_mlp", False)
+            )
             for i in range(start_layer, end_layer)
         )
     )
@@ -701,8 +711,13 @@ def capture_prefill_graph(
     # level (e.g. DeepSeek-OCR: OCR wrapper -> Deepseek*ForCausalLM ->
     # text model -> `.layers`). Descend the `.model` chain until we find it.
     layer_model = language_model
-    while not hasattr(layer_model, "layers") and hasattr(layer_model, "model"):
-        layer_model = layer_model.model
+    while not hasattr(layer_model, "layers"):
+        if hasattr(layer_model, "model"):
+            layer_model = layer_model.model
+        elif hasattr(layer_model, "language_model"):
+            layer_model = layer_model.language_model
+        else:
+            break
 
     if not hasattr(layer_model, "layers"):
         log_info_on_rank0(
@@ -736,6 +751,7 @@ def capture_prefill_graph(
             moe_layers=model_runner.moe_layers,
             start_layer=model_runner.layer_info.start_layer,
             end_layer=model_runner.layer_info.end_layer,
+            layer_model=layer_model,
         )
     )
     # A decoder may own fewer attention layers than the runner's layer range,

@@ -2938,6 +2938,13 @@ class Envs:
     SGLANG_OPT_ERNIE5_5_FUSE_INEXACT = EnvBool(True)
 
     # ===================================================================
+    # Nemotron Shortcut / Mistral 5 (Hopper SM90)
+    # ===================================================================
+    # PR 1: SM90 model infra (MXFP8 exact W8A16, tiny_gemm, breakable prefill CG,
+    #       draft_extend CG, CUDA graph push-flush, Mamba prompt-end checkpoint).
+    SGLANG_MISTRAL5_OPT_INFRA = EnvBool(True)
+
+    # ===================================================================
     # Symmetric memory
     # ===================================================================
     SGLANG_SYMM_MEM_PREALLOC_GB_SIZE = EnvInt(-1)

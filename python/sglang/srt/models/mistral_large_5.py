@@ -406,6 +406,17 @@ class MistralLarge5ForConditionalGeneration(nn.Module):
             },
         )
 
+    @classmethod
+    def get_model_config_for_expert_location(cls, config):
+        from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+
+        text_config = config.get_text_config()
+        return ModelConfigForExpertLocation(
+            num_layers=text_config.num_hidden_layers,
+            num_logical_experts=text_config.n_routed_experts,
+            num_groups=getattr(text_config, "n_group", None),
+        )
+
 
 def _load_mistral_large_5_weights(
     model: nn.Module,
