@@ -2943,6 +2943,10 @@ class Envs:
     # PR 1: SM90 model infra (MXFP8 exact W8A16, tiny_gemm, breakable prefill CG,
     #       draft_extend CG, CUDA graph push-flush, Mamba prompt-end checkpoint).
     SGLANG_MISTRAL5_OPT_INFRA = EnvBool(True)
+    # PR 4: SM90 Sparse-MQA & Indexer (CUDA FP8 union verify + bitplane, WGMMA union
+    #       prefill, contiguous gather, fused indexer/store, dsv4 topk_v2, zig-zag
+    #       TP indexer sharding, FP32/dim-0 multimem AG).
+    SGLANG_MISTRAL5_OPT_SPARSE_MQA = EnvBool(True)
 
     # ===================================================================
     # Symmetric memory

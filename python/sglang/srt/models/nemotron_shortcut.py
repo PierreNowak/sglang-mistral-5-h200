@@ -539,6 +539,17 @@ class NemotronShortcutAttention(nn.Module):
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         if self.indexer is None:
             out = self.attn(q, k, v, forward_batch)
+        elif isinstance(self.indexer, MistralLarge5Indexer):
+            attn_backend = getattr(forward_batch, "attn_backend", None)
+            full_backend = getattr(attn_backend, "full_attn_backend", attn_backend)
+            fwd_meta = getattr(full_backend, "forward_metadata", None)
+            need_q = not (
+                fwd_meta is not None
+                and getattr(fwd_meta, "causal_slots", None) is not None
+            )
+            out = self.attn(
+                q, k, v, forward_batch, **self.indexer(hidden_states, need_q=need_q)
+            )
         else:
             out = self.attn(q, k, v, forward_batch, **self.indexer(hidden_states))
         if (

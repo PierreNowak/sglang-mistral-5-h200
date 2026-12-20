@@ -318,6 +318,71 @@ class TestMistralLarge5DeterminismContract(CustomTestCase):
                         )._defers_checkpoint(req, 4, 4)
                     )
 
+    def test_opt_sparse_mqa_determinism_contract(self):
+        from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
+            MultimemAllGatherer,
+        )
+        from sglang.srt.layers.attention import sparse_mqa_backend
+        from sglang.srt.mem_cache import sparse_mqa_kv_pool
+
+        class _StubSparseMqaBackend(sparse_mqa_backend.SparseMqaAttnBackend):
+            def __init__(self):
+                pass
+
+        backend_stub = _StubSparseMqaBackend()
+        fake_tp_group = SimpleNamespace(cpu_group=object())
+
+        with (
+            patch.object(
+                sparse_mqa_backend,
+                "get_platform",
+                return_value=SimpleNamespace(is_sm90=True),
+            ),
+            patch.object(
+                sparse_mqa_kv_pool,
+                "get_platform",
+                return_value=SimpleNamespace(is_sm90=True),
+            ),
+        ):
+            with (
+                _deterministic_exec_context(),
+                envs.SGLANG_MISTRAL5_OPT_SPARSE_MQA.override(True),
+            ):
+                self.assertTrue(sparse_mqa_backend._fast_topk_enabled())
+                self.assertTrue(sparse_mqa_backend._prefill_contiguous_enabled())
+                self.assertTrue(sparse_mqa_kv_pool._fused_index_store_enabled())
+                self.assertTrue(MultimemAllGatherer._dtype_supported(torch.float32))
+
+            with (
+                _deterministic_exec_context(),
+                envs.SGLANG_MISTRAL5_OPT_SPARSE_MQA.override(False),
+            ):
+                self.assertFalse(sparse_mqa_backend._fast_topk_enabled())
+                self.assertFalse(sparse_mqa_backend._prefill_contiguous_enabled())
+                self.assertFalse(sparse_mqa_kv_pool._fused_index_store_enabled())
+                self.assertIsNone(backend_stub._init_topk_multimem_ag(fake_tp_group))
+                # MultimemAllGatherer stays generic for non-Mistral-5 FP32 callers.
+                self.assertTrue(MultimemAllGatherer._dtype_supported(torch.float32))
+
+            for label, det_flag, rl_target in _DETERMINISTIC_CASES:
+                with (
+                    self.subTest(mode=label),
+                    _deterministic_exec_context(
+                        enable_deterministic_inference=det_flag,
+                        rl_on_policy_target=rl_target,
+                    ),
+                    envs.SGLANG_MISTRAL5_OPT_SPARSE_MQA.override(True),
+                ):
+                    self.assertFalse(sparse_mqa_backend._fast_topk_enabled())
+                    self.assertFalse(sparse_mqa_backend._prefill_contiguous_enabled())
+                    self.assertFalse(sparse_mqa_kv_pool._fused_index_store_enabled())
+                    self.assertIsNone(
+                        backend_stub._init_topk_multimem_ag(fake_tp_group)
+                    )
+                    self.assertFalse(
+                        MultimemAllGatherer._dtype_supported(torch.float32)
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
