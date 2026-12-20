@@ -488,7 +488,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         so the sampled token X and packed distribution q always come from one
         identical formula.
         """
-        from sglang.srt.layers.logits_processor import VocabSlice
+        from sglang.srt.layers.logits_layout import VocabSlice
         from sglang.srt.speculative.vocab_parallel_spec_sampling import (
             sharded_sample_draft_proposal,
         )
