@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     EvictParams,
@@ -65,6 +67,21 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
 
+def _is_mistral_large_5_kv_pool(kv_pool: object) -> bool:
+    """Return True if ``kv_pool`` is (or wraps) Mistral 5's SparseMqaTokenToKVPool."""
+    if kv_pool is None:
+        return False
+    from sglang.srt.mem_cache.sparse_mqa_kv_pool import SparseMqaTokenToKVPool
+
+    return (
+        isinstance(kv_pool, SparseMqaTokenToKVPool)
+        or isinstance(
+            getattr(kv_pool, "full_attention_pool", None), SparseMqaTokenToKVPool
+        )
+        or isinstance(getattr(kv_pool, "full_kv_pool", None), SparseMqaTokenToKVPool)
+    )
+
+
 def branching_checkpoint_depth(
     full_kv_hit_length: int, mamba_boundary_len: int, checkpoint_grid: int
 ) -> Optional[int]:
@@ -103,6 +120,12 @@ class MambaComponent(TreeComponent):
         )
         self.mamba_max_states_per_path = get_exec().mamba.mamba_path_state_cap
         self.checkpoints_level = get_exec().mamba.hybrid_cache_checkpoints_level
+        kv_pool = (
+            params.token_to_kv_pool_allocator.get_kvcache()
+            if params.token_to_kv_pool_allocator is not None
+            else None
+        )
+        self._is_mistral_large_5 = _is_mistral_large_5_kv_pool(kv_pool)
         # --radix-eviction-policy state_cost: None keeps the LRU walk.
         self.state_cost = (
             StateCostStrategy(**(params.eviction_policy_config or {}))
@@ -1013,10 +1036,21 @@ class MambaComponent(TreeComponent):
         if branching_seqlen is not None and checkpoint_len == branching_seqlen:
             return False
         completed_len = req.extend_end if req.bidir_prefix_len >= 0 else token_ids_len
-        return not (
-            get_disagg().disaggregation_mode == "prefill"
-            and completed_len >= len(req.origin_input_ids)
-        )
+        if completed_len >= len(req.origin_input_ids):
+            if get_disagg().disaggregation_mode == "prefill":
+                return False
+            if (
+                self.checkpoints_level >= 2
+                and (
+                    self.mamba_max_states_per_path < 0
+                    or self.mamba_max_states_per_path >= 2
+                )
+                and getattr(self, "_is_mistral_large_5", False)
+                and envs.SGLANG_MISTRAL5_OPT_INFRA.get()
+                and not batch_invariant_or_deterministic()
+            ):
+                return False
+        return True
 
     # A state-only block-bidirectional prefill ends where its key ends,
     # so keeping its exact state spares later questions a recompute.

@@ -41,6 +41,7 @@ from sglang.srt.configs.nemotron_shortcut import (
     gdp_value_dim,
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
     dp_scatter,
@@ -65,6 +66,8 @@ from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
 )
 from sglang.srt.layers.quantization import QuantizationConfig
+from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.utils.common import add_prefix
@@ -82,9 +85,91 @@ from sglang.srt.models.nemotron_shortcut_vision import (
     nemotron_shortcut_image_features,
 )
 from sglang.srt.models.pixtral import PixtralHFVisionModel
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_platform
 
 logger = logging.getLogger(__name__)
+
+
+def _sm90_fusion_enabled(env_var, *, config: Optional[PretrainedConfig] = None) -> bool:
+    """Whether an SM90-only Mistral 5 optimization is active (computed in ``__init__``)."""
+    if config is not None and not is_mistral_large_5_text_config(config):
+        return False
+    return (
+        bool(get_platform().is_sm90)
+        and env_var.get()
+        and not batch_invariant_or_deterministic()
+    )
+
+
+def _tiny_latent_gemm_max_tokens(n: int, k: int) -> int:
+    """Max token count where ``tiny_gemm_bf16`` beats cuBLAS for replicated
+    BF16 latent projections on Hopper (SM90); 0 on other architectures or
+    unsupported shapes."""
+    from sglang.kernels.arch import current_arch
+    from sglang.kernels.ops.gemm.tiny_gemm import can_use_tiny_gemm
+
+    cuda = current_arch().cuda
+    if cuda is None or cuda.sm_version != 90 or not can_use_tiny_gemm(n, k):
+        return 0
+    kn = k * n
+    if kn <= 13_000_000:
+        return 32
+    return 16
+
+
+def _replicated_bf16_max_tokens(
+    linear: ReplicatedLinear, *, config: Optional[PretrainedConfig] = None
+) -> int:
+    """Precompute the ``tiny_gemm_bf16`` token cap for a replicated BF16 linear
+    once in ``__init__``; returns 0 when ineligible."""
+    if (
+        not _sm90_fusion_enabled(envs.SGLANG_MISTRAL5_OPT_INFRA, config=config)
+        or not isinstance(linear, ReplicatedLinear)
+        or not isinstance(linear.quant_method, UnquantizedLinearMethod)
+        or linear.bias is not None
+        or linear.weight.dtype != torch.bfloat16
+    ):
+        return 0
+    return _tiny_latent_gemm_max_tokens(*linear.weight.shape)
+
+
+def _replicated_bf16_linear(
+    linear: ReplicatedLinear,
+    x: torch.Tensor,
+    *,
+    max_tokens: Optional[int] = None,
+) -> torch.Tensor:
+    """Run a ``ReplicatedLinear`` via ``tiny_gemm_bf16`` for small-M BF16
+    batches when enabled and non-deterministic, else standard linear."""
+    cap = _replicated_bf16_max_tokens(linear) if max_tokens is None else max_tokens
+    if cap > 0 and x.is_cuda and x.dtype == torch.bfloat16 and 0 < x.shape[0] <= cap:
+        from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
+
+        return tiny_gemm_bf16(x.contiguous(), linear.weight)
+    out, _ = linear(x)
+    return out
+
+
+def _tp_bf16_linear_max_tokens(
+    linear: nn.Module,
+    *,
+    config: PretrainedConfig,
+    max_tokens_cap: int,
+) -> int:
+    """Precompute small-M ``tiny_gemm_bf16`` token cap for a TP-sharded BF16
+    Mistral 5 trunk linear on SM90; 0 when ineligible."""
+    if (
+        max_tokens_cap <= 0
+        or not _sm90_fusion_enabled(envs.SGLANG_MISTRAL5_OPT_INFRA, config=config)
+        or not isinstance(linear.quant_method, UnquantizedLinearMethod)
+        or linear.bias is not None
+        or linear.weight.dtype != torch.bfloat16
+    ):
+        return 0
+    from sglang.kernels.ops.gemm.tiny_gemm import can_use_tiny_gemm
+
+    n, k = linear.weight.shape
+    return max_tokens_cap if can_use_tiny_gemm(n, k) else 0
 
 
 def clamped_relu2(x: torch.Tensor, clamp_value: float) -> torch.Tensor:
@@ -185,11 +270,51 @@ class NemotronShortcutMLP(nn.Module):
             ),
             prefix=add_prefix("down_proj", prefix),
         )
+        up_n, up_k = self.up_proj.weight.shape
+        self._tiny_up_max_tokens = _tp_bf16_linear_max_tokens(
+            self.up_proj,
+            config=config,
+            max_tokens_cap=16 if up_n * up_k <= 20_000_000 else 8,
+        )
+        down_n, down_k = self.down_proj.weight.shape
+        self._tiny_down_max_tokens = _tp_bf16_linear_max_tokens(
+            self.down_proj,
+            config=config,
+            max_tokens_cap=16 if down_n * down_k <= 20_000_000 else 8,
+        )
+        self._down_tp_size = (
+            get_parallel().attn_tp_size
+            if parallel_group == "attn_tp"
+            else get_parallel().tp_size
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x, _ = self.up_proj(x)
-        x, _ = self.down_proj(clamped_relu2(x, self.clamp_value))
-        return x
+        if (
+            self._tiny_up_max_tokens > 0
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and 0 < x.shape[0] <= self._tiny_up_max_tokens
+        ):
+            from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
+
+            h = clamped_relu2(
+                tiny_gemm_bf16(x.contiguous(), self.up_proj.weight), self.clamp_value
+            )
+        else:
+            x, _ = self.up_proj(x)
+            h = clamped_relu2(x, self.clamp_value)
+        if (
+            self._down_tp_size == 1
+            and self._tiny_down_max_tokens > 0
+            and h.is_cuda
+            and h.dtype == torch.bfloat16
+            and 0 < h.shape[0] <= self._tiny_down_max_tokens
+        ):
+            from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
+
+            return tiny_gemm_bf16(h.contiguous(), self.down_proj.weight)
+        out, _ = self.down_proj(h)
+        return out
 
 
 class _Conv1dWeight(nn.Module):
@@ -252,6 +377,13 @@ class NemotronShortcutGDPMixer(nn.Module):
             use_dp_attention_reduce=is_dp_attention_enabled(),
             prefix=add_prefix("out_proj", prefix),
         )
+        out_kn = self.out_proj.weight.shape[0] * self.out_proj.weight.shape[1]
+        self._tiny_out_max_tokens = _tp_bf16_linear_max_tokens(
+            self.out_proj,
+            config=config,
+            max_tokens_cap=16 if out_kn <= 5_000_000 else 0,
+        )
+        self._out_tp_size = tp_size
         self.attn = RadixLinearAttention(
             layer_id=layer_id,
             num_q_heads=self.num_heads,
@@ -277,6 +409,16 @@ class NemotronShortcutGDPMixer(nn.Module):
         core = self.attn(forward_batch, mixed_qkv=mixed_vkq.contiguous(), a=a, b=b)
         core = core.reshape(-1, self.value_dim)
         core = self.norm(core, z.contiguous())
+        if (
+            self._out_tp_size == 1
+            and self._tiny_out_max_tokens > 0
+            and core.is_cuda
+            and core.dtype == torch.bfloat16
+            and 0 < core.shape[0] <= self._tiny_out_max_tokens
+        ):
+            from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
+
+            return tiny_gemm_bf16(core.contiguous(), self.out_proj.weight)
         out, _ = self.out_proj(core)
         return out
 
@@ -359,6 +501,13 @@ class NemotronShortcutAttention(nn.Module):
             use_dp_attention_reduce=is_dp_attention_enabled(),
             prefix=add_prefix("o_proj", prefix),
         )
+        o_n, o_k = self.o_proj.weight.shape
+        self._tiny_o_max_tokens = _tp_bf16_linear_max_tokens(
+            self.o_proj,
+            config=config,
+            max_tokens_cap=8 if (o_k >= 2048 and o_n * o_k <= 12_000_000) else 0,
+        )
+        self._o_tp_size = tp_size
         # The indexer picks each query's top-k keys: one-head query/key for
         # SDSA (sdsa_backend.py), multi-head FP8 queries with head weights for
         # Mistral 5's sparse MQA (sparse_mqa_backend.py).
@@ -392,6 +541,16 @@ class NemotronShortcutAttention(nn.Module):
             out = self.attn(q, k, v, forward_batch)
         else:
             out = self.attn(q, k, v, forward_batch, **self.indexer(hidden_states))
+        if (
+            self._o_tp_size == 1
+            and self._tiny_o_max_tokens > 0
+            and out.is_cuda
+            and out.dtype == torch.bfloat16
+            and 0 < out.shape[0] <= self._tiny_o_max_tokens
+        ):
+            from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
+
+            return tiny_gemm_bf16(out.contiguous(), self.o_proj.weight)
         out, _ = self.o_proj(out)
         return out
 
@@ -466,14 +625,15 @@ _ROUTE_BY_BIAS_SPACE = {"logit": route_logit_space, "score": route_score_space}
 
 def _check_clamped_relu2_backend() -> None:
     """The experts' soft-clamped squared ReLU runs on FlashInfer's CuTe-DSL
-    NVFP4 / MXFP8 MoE and on Triton (BF16 experts, as in the MTP head)."""
+    NVFP4 / MXFP8 MoE, on Humming (Hopper SM90 W4A16 MXFP4), and on Triton
+    (BF16 experts, as in the MTP head)."""
     backend = get_moe_runner_backend()
-    if backend.is_flashinfer_cutedsl() or backend.is_triton():
+    if backend.is_flashinfer_cutedsl() or backend.is_humming() or backend.is_triton():
         return
     raise ValueError(
         "Nemotron Shortcut experts use a soft-clamped squared ReLU; launch with "
-        "--moe-runner-backend flashinfer_cutedsl (triton for BF16 experts) "
-        "and --speculative-moe-runner-backend triton."
+        "--moe-runner-backend flashinfer_cutedsl (humming on Hopper SM90, "
+        "triton for BF16 experts) and --speculative-moe-runner-backend triton."
     )
 
 
@@ -499,6 +659,18 @@ class NemotronShortcutMoE(nn.Module):
         )
         self.gate.e_score_correction_bias = nn.Parameter(
             torch.empty(config.n_routed_experts, dtype=torch.float32)
+        )
+        from sglang.kernels.ops.gemm.tiny_gemm import tiny_router_gemm_max_tokens
+
+        self.tiny_router_gemm_max_tokens = (
+            tiny_router_gemm_max_tokens(
+                num_experts=config.n_routed_experts,
+                hidden_size=config.hidden_size,
+                weight_dtype=self.gate.weight.dtype,
+            )
+            if _sm90_fusion_enabled(envs.SGLANG_MISTRAL5_OPT_INFRA, config=config)
+            and self.gate.weight.dtype == torch.bfloat16
+            else 0
         )
         _check_clamped_relu2_backend()
         self.experts = get_moe_impl_class(quant_config)(
@@ -549,6 +721,12 @@ class NemotronShortcutMoE(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("fc2_latent_proj", prefix),
         )
+        self._tiny_fc2_latent_max_tokens = _replicated_bf16_max_tokens(
+            self.fc2_latent_proj, config=config
+        )
+        self._tiny_fc1_latent_max_tokens = _replicated_bf16_max_tokens(
+            self.fc1_latent_proj, config=config
+        )
         self.shared_experts = NemotronShortcutMLP(
             config,
             intermediate_size=config.moe_shared_expert_intermediate_size,
@@ -581,19 +759,41 @@ class NemotronShortcutMoE(nn.Module):
         dp_scatter(local_tokens=local, global_tokens=out, forward_batch=forward_batch)
         return local
 
+    def _run_router(self, routed_input: torch.Tensor) -> torch.Tensor:
+        # Megatron routes in FP32; BF16 operands with FP32 accumulation match it.
+        if (
+            self.tiny_router_gemm_max_tokens > 0
+            and routed_input.is_cuda
+            and routed_input.dtype == torch.bfloat16
+            and 0 < routed_input.shape[0] <= self.tiny_router_gemm_max_tokens
+        ):
+            from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
+
+            return tiny_gemm_bf16(
+                routed_input.contiguous(),
+                self.gate.weight,
+                out_dtype=torch.float32,
+            )
+        return torch.mm(routed_input, self.gate.weight.t(), out_dtype=torch.float32)
+
     def _forward(
         self, routed_input: torch.Tensor, shared_input: torch.Tensor
     ) -> torch.Tensor:
-        # Megatron routes in FP32; BF16 operands with FP32 accumulation match it.
-        router_logits = torch.mm(
-            routed_input, self.gate.weight.t(), out_dtype=torch.float32
-        )
+        router_logits = self._run_router(routed_input)
         topk_output = self.topk(routed_input, router_logits)
-        latent, _ = self.fc1_latent_proj(routed_input)
+        latent = _replicated_bf16_linear(
+            self.fc1_latent_proj,
+            routed_input,
+            max_tokens=self._tiny_fc1_latent_max_tokens,
+        )
         routed = self.experts(latent, topk_output)
         if self.reduce_routed:
             routed = tensor_model_parallel_all_reduce(routed)
-        out, _ = self.fc2_latent_proj(self.fc2_norm(routed))
+        out = _replicated_bf16_linear(
+            self.fc2_latent_proj,
+            self.fc2_norm(routed),
+            max_tokens=self._tiny_fc2_latent_max_tokens,
+        )
         return out + self.shared_experts(shared_input)
 
 
@@ -783,20 +983,62 @@ class NemotronShortcutTextModel(nn.Module):
         self.residual_dtype = (
             torch.float32 if config.residual_in_fp32 else torch.get_default_dtype()
         )
+        self._use_graph_push_flush = _sm90_fusion_enabled(
+            envs.SGLANG_MISTRAL5_OPT_INFRA, config=config
+        )
+        self._graph_flush_events: dict[int, Optional[torch.cuda.Event]] = {}
+
+    @property
+    def supports_hybrid_prefill_graph(self) -> bool:
+        return _sm90_fusion_enabled(envs.SGLANG_MISTRAL5_OPT_INFRA, config=self.config)
+
+    def _maybe_record_graph_flush(self, layer_idx: int) -> None:
+        # When a captured decode graph has zero NCCL nodes (all custom SymmMem
+        # collectives) after the in-graph metadata external event, CUDA batches
+        # all ~1000 remaining kernel nodes into one host push-buffer build
+        # (~1.2 ms) before ringing the GPU doorbell. Planting lightweight
+        # external-event boundaries at exponentially spaced early layers
+        # flushes the first batches immediately so the GPU runs layers 0..11
+        # while the host finishes submitting layers 12..N.
+        if (
+            not self._use_graph_push_flush
+            or layer_idx not in (1, 4, 12)
+            or torch.compiler.is_compiling()
+            or not torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        ev = self._graph_flush_events.get(layer_idx)
+        if ev is None and layer_idx not in self._graph_flush_events:
+            from sglang.srt.model_executor.runner_utils.shared_read_event import (
+                make_external_event,
+            )
+
+            ev = make_external_event(torch.cuda)
+            self._graph_flush_events[layer_idx] = ev
+        if ev is not None:
+            ev.record()
 
     def get_input_embeddings(self) -> VocabParallelEmbedding:
         return self.embed_tokens
 
     def forward(
         self,
-        input_ids: torch.Tensor,
-        forward_batch: ForwardBatch,
+        input_ids: Optional[torch.Tensor],
+        positions: Optional[torch.Tensor] = None,
+        forward_batch: Optional[ForwardBatch] = None,
         input_embeds: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if isinstance(positions, ForwardBatch):
+            if forward_batch is not None and input_embeds is None:
+                input_embeds = forward_batch
+            forward_batch = positions
+            positions = None
+        assert forward_batch is not None
         if input_embeds is None:
             input_embeds = self.embed_tokens(input_ids)
         streams = input_embeds.repeat(1, self.num_streams).to(self.residual_dtype)
-        for layer in self.layers:
+        for i, layer in enumerate(self.layers):
+            self._maybe_record_graph_flush(i)
             streams = layer(streams, forward_batch)
         return self.norm(self.residual_readout(streams))
 

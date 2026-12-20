@@ -176,7 +176,9 @@ class HummingRunnerCore(MoeRunnerCore):
         self.num_experts = config.num_local_experts
         self.global_num_experts = config.num_experts
         self.activation = config.activation
+        self.is_gated = config.is_gated
         self.swiglu_limit = config.swiglu_limit
+        self.gemm1_clamp_limit = config.gemm1_clamp_limit
         self.layer: torch.nn.Module | None = None
         self.humming_gemm_configs = {}
         HummingRunnerCore.runner_cores[id(self)] = self
@@ -282,7 +284,7 @@ class HummingRunnerCore(MoeRunnerCore):
                 "dtype": dtypes.torch_dtype_map.get(gate_up_dtype, torch.uint8),
             },
             "gate_up_output": {
-                "shape": (real_shape_m, N * 2),
+                "shape": (real_shape_m, N * 2 if self.is_gated else N),
                 "dtype": output_dtype,
             },
             "activation_output": {
@@ -363,6 +365,14 @@ class HummingRunnerCore(MoeRunnerCore):
         return buffers
 
     def apply_activation(self, inputs: torch.Tensor, outputs: torch.Tensor):
+        if self.activation == "relu2" and not self.is_gated:
+            x = inputs.float()
+            if self.gemm1_clamp_limit is not None:
+                limit = float(self.gemm1_clamp_limit)
+                x = limit * torch.tanh(x / limit)
+            y = torch.relu(x.to(outputs.dtype))
+            outputs.copy_(torch.square(y))
+            return
         if self.activation == "silu" and self.swiglu_limit is not None:
             from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
                 act_and_mul_triton,

@@ -169,6 +169,30 @@ def is_mistral_large_5_text_config(config: PretrainedConfig) -> bool:
     return config.model_type == MISTRAL_LARGE_5_TEXT_MODEL_TYPE
 
 
+def is_mistral_large_5_config(config: Any) -> bool:
+    """Return True for Mistral 5 text or composite VLM configs; False otherwise."""
+    if config is None:
+        return False
+    if getattr(config, "model_type", None) in (
+        MISTRAL_LARGE_5_MODEL_TYPE,
+        MISTRAL_LARGE_5_TEXT_MODEL_TYPE,
+    ):
+        return True
+    get_text = getattr(config, "get_text_config", None)
+    if callable(get_text):
+        text_cfg = get_text()
+        if (
+            text_cfg is not None
+            and getattr(text_cfg, "model_type", None) == MISTRAL_LARGE_5_TEXT_MODEL_TYPE
+        ):
+            return True
+    text_cfg = getattr(config, "text_config", None)
+    return (
+        text_cfg is not None
+        and getattr(text_cfg, "model_type", None) == MISTRAL_LARGE_5_TEXT_MODEL_TYPE
+    )
+
+
 def parse_hybrid_layer_pattern(pattern: str) -> tuple[list[str], list[int]]:
     """``layer_types`` and the checkpoint layer id of each layer: a mixer, or
     ``-`` (dense MLP), is a layer; ``E`` turns the mixer before it into a
