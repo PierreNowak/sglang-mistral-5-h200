@@ -358,6 +358,88 @@ class TestMistralLarge5DeterminismContract(CustomTestCase):
                 ):
                     self.assertFalse(can_use_sm90_mxfp4_xdec(layer))
 
+    def test_opt_dist_determinism_and_nemotron4_guard(self):
+        from sglang.srt.layers.moe import MoeRunnerConfig
+        from sglang.srt.layers.moe.ep_chunk_loan import ep_chunk_loan_max_l
+        from sglang.srt.layers.moe.moe_runner.humming import HummingRunnerCore
+        from sglang.srt.models.mistral_large_5 import _load_static_eplb_permutation
+        from sglang.srt.models.nemotron_shortcut import (
+            _sm90_fusion_enabled,
+            use_replicated_embedding,
+        )
+
+        m5_cfg = self._m5_config()
+        nem4_cfg = self._nem4_config()
+        moe_cfg = MoeRunnerConfig(
+            num_experts=4,
+            num_local_experts=4,
+            activation="relu2",
+            is_gated=False,
+            swiglu_limit=None,
+            gemm1_clamp_limit=16.0,
+        )
+
+        with (
+            patch(
+                "sglang.srt.runtime_context.get_platform",
+                return_value=SimpleNamespace(is_sm90=True),
+            ),
+            patch(
+                "sglang.srt.layers.moe.moe_runner.humming.get_platform",
+                return_value=SimpleNamespace(is_sm90=True),
+            ),
+            patch(
+                "sglang.srt.models.nemotron_shortcut.get_platform",
+                return_value=SimpleNamespace(is_sm90=True),
+            ),
+            patch(
+                "sglang.srt.models.nemotron_shortcut.is_dp_attention_enabled",
+                return_value=False,
+            ),
+        ):
+            with (
+                _deterministic_exec_context(),
+                envs.SGLANG_MISTRAL5_OPT_DIST.override(True),
+                envs.SGLANG_OPT_REPLICATED_EMBEDDING.override(True),
+            ):
+                self.assertEqual(ep_chunk_loan_max_l(), 4)
+                self.assertTrue(HummingRunnerCore(moe_cfg)._use_triton_clamped_relu2)
+                self.assertTrue(
+                    _sm90_fusion_enabled(envs.SGLANG_MISTRAL5_OPT_DIST, config=m5_cfg)
+                )
+                self.assertFalse(
+                    _sm90_fusion_enabled(envs.SGLANG_MISTRAL5_OPT_DIST, config=nem4_cfg)
+                )
+                self.assertTrue(use_replicated_embedding(m5_cfg))
+                self.assertFalse(use_replicated_embedding(nem4_cfg))
+
+            with (
+                _deterministic_exec_context(),
+                envs.SGLANG_MISTRAL5_OPT_DIST.override(False),
+                envs.SGLANG_OPT_REPLICATED_EMBEDDING.override(True),
+                envs.SGLANG_MISTRAL5_STATIC_EPLB_PATH.override("/nonexistent.json"),
+            ):
+                self.assertEqual(ep_chunk_loan_max_l(), 0)
+                self.assertFalse(HummingRunnerCore(moe_cfg)._use_triton_clamped_relu2)
+                self.assertFalse(use_replicated_embedding(m5_cfg))
+                self.assertIsNone(_load_static_eplb_permutation(1, 4))
+
+            for label, det_flag, rl_target in _DETERMINISTIC_CASES:
+                with (
+                    self.subTest(mode=label),
+                    _deterministic_exec_context(
+                        enable_deterministic_inference=det_flag,
+                        rl_on_policy_target=rl_target,
+                    ),
+                    envs.SGLANG_MISTRAL5_OPT_DIST.override(True),
+                    envs.SGLANG_MISTRAL5_STATIC_EPLB_PATH.override("/nonexistent.json"),
+                ):
+                    self.assertEqual(ep_chunk_loan_max_l(), 0)
+                    self.assertFalse(
+                        HummingRunnerCore(moe_cfg)._use_triton_clamped_relu2
+                    )
+                    self.assertIsNone(_load_static_eplb_permutation(1, 4))
+
 
 if __name__ == "__main__":
     unittest.main()

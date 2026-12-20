@@ -110,6 +110,18 @@ class CudaRTLibrary:
             cudaError_t,
             [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, cudaMemcpyKind],
         ),
+        # cudaError_t cudaMemcpyAsync ( void* dst, const void* src, size_t count, cudaMemcpyKind kind, cudaStream_t stream ) # noqa
+        Function(
+            "cudaMemcpyAsync",
+            cudaError_t,
+            [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                cudaMemcpyKind,
+                ctypes.c_void_p,
+            ],
+        ),
         # cudaError_t cudaIpcGetMemHandle ( cudaIpcMemHandle_t* handle, void* devPtr ) # noqa
         Function(
             "cudaIpcGetMemHandle",
@@ -121,6 +133,12 @@ class CudaRTLibrary:
             "cudaIpcOpenMemHandle",
             cudaError_t,
             [ctypes.POINTER(ctypes.c_void_p), cudaIpcMemHandle_t, ctypes.c_uint],
+        ),
+        # cudaError_t cudaIpcCloseMemHandle ( void* devPtr ) # noqa
+        Function(
+            "cudaIpcCloseMemHandle",
+            cudaError_t,
+            [ctypes.c_void_p],
         ),
     ]
 
@@ -194,6 +212,16 @@ class CudaRTLibrary:
         kind = cudaMemcpyDefault
         self.CUDART_CHECK(self.funcs["cudaMemcpy"](dst, src, count, kind))
 
+    def cudaMemcpyAsync(
+        self,
+        dst: ctypes.c_void_p,
+        src: ctypes.c_void_p,
+        count: int,
+        stream: ctypes.c_void_p,
+        kind: int = 3,  # cudaMemcpyDeviceToDevice
+    ) -> None:
+        self.CUDART_CHECK(self.funcs["cudaMemcpyAsync"](dst, src, count, kind, stream))
+
     def cudaIpcGetMemHandle(self, devPtr: ctypes.c_void_p) -> cudaIpcMemHandle_t:
         handle = cudaIpcMemHandle_t()
         self.CUDART_CHECK(
@@ -210,3 +238,6 @@ class CudaRTLibrary:
             )
         )
         return devPtr
+
+    def cudaIpcCloseMemHandle(self, devPtr: ctypes.c_void_p) -> None:
+        self.CUDART_CHECK(self.funcs["cudaIpcCloseMemHandle"](devPtr))

@@ -70,6 +70,19 @@ _SM103_FP8_SMALL_M_SHAPES = frozenset(
 )
 
 
+_SM90_FP8_SMALL_M_SHAPES = frozenset(
+    {
+        (12288, 3072),  # Mistral 5 Nano dense ffn up_proj
+        (3072, 12288),  # Mistral 5 Nano dense ffn down_proj
+        (4096, 3072),  # Mistral 5 Nano shared_experts up_proj
+        (3072, 4096),  # Mistral 5 Nano shared_experts down_proj / Sparse-MQA o_proj
+        (4608, 3072),  # Mistral 5 Nano Sparse-MQA qkv_proj
+        (512, 3072),  # Mistral 5 Nano Sparse-MQA indexer wq_b
+        (3072, 6144),  # Mistral 5 Nano mtp_linear
+    }
+)
+
+
 def _resolve_backend(backend: FusedAGemmBackend | str) -> FusedAGemmBackend:
     backend = FusedAGemmBackend(backend)
     return _AUTO_BACKEND if backend == FusedAGemmBackend.AUTO else backend
@@ -96,8 +109,12 @@ def fused_a_gemm_weight_eligible(
 
 
 def fp8_small_m_eligible(layer: torch.nn.Module, weight_block_size: list[int]) -> bool:
-    # SM10x only (SM100, SM103, SM107), where the kernel is validated; MXFP8-view layers have 32-wide K blocks.
-    if not _IS_CUDA or _DEVICE_SM // 10 != 10 or weight_block_size != [128, 128]:
+    # SM90 (Mistral 5 Nano block-FP8 trunk) and SM10x (SM100, SM103, SM107); MXFP8-view layers have 32-wide K blocks.
+    if (
+        not _IS_CUDA
+        or _DEVICE_SM // 10 not in (9, 10)
+        or weight_block_size != [128, 128]
+    ):
         return False
     from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
     from sglang.srt.layers.quantization.fp8_utils import get_fp8_gemm_runner_backend
@@ -112,9 +129,12 @@ def fp8_small_m_eligible(layer: torch.nn.Module, weight_block_size: list[int]) -
 
     weight, scale = layer.weight, layer.weight_scale_inv
     n, k = weight.shape
-    supported_shape = (n, k) in _FP8_SMALL_M_SHAPES or (
-        _DEVICE_SM == 103 and (n, k) in _SM103_FP8_SMALL_M_SHAPES
-    )
+    if _DEVICE_SM // 10 == 9:
+        supported_shape = (n, k) in _SM90_FP8_SMALL_M_SHAPES
+    else:
+        supported_shape = (n, k) in _FP8_SMALL_M_SHAPES or (
+            _DEVICE_SM == 103 and (n, k) in _SM103_FP8_SMALL_M_SHAPES
+        )
     if not supported_shape:
         return False
 

@@ -565,6 +565,39 @@ def prepare_sm90_mxfp4_xdec_layer(layer: torch.nn.Module) -> None:
         decode_mod=decode_mod,
         prefill_mod=prefill_mod,
     )
+    if (
+        prefill_mod is not None
+        and num_global_experts > num_local_experts
+        and not getattr(layer, "is_draft", False)
+    ):
+        from sglang.srt.layers.moe.ep_chunk_loan import (
+            ep_chunk_loan_max_l,
+            get_ep_chunk_loan_manager,
+        )
+        from sglang.srt.runtime_context import get_parallel
+
+        if ep_chunk_loan_max_l() > 0:
+            parallel = get_parallel()
+            ep_group = getattr(parallel, "moe_ep_group", None)
+            layer_id = getattr(layer, "layer_id", None)
+            if (
+                ep_group is not None
+                and layer_id is not None
+                and int(ep_group.world_size) > 1
+                and int(parallel.tp_size) == int(ep_group.world_size)
+                and int(parallel.attn_dp_size) == 1
+            ):
+                loan_mgr = get_ep_chunk_loan_manager(
+                    ep_group=ep_group,
+                    device=w13_packed.device,
+                    hidden_size=hidden_size,
+                    intermediate_size=intermediate_size,
+                    num_local_experts=num_local_experts,
+                    num_global_experts=num_global_experts,
+                    top_k=top_k,
+                )
+                if loan_mgr is not None:
+                    loan_mgr.register_layer(int(layer_id), layer.sm90_mxfp4_xdec_state)
     logger.info_once(
         "Enabled SM90 persistent W4A16 MXFP4 fused MoE "
         "(H=%d, I=%d, E_local=%d, cap=%d, max_chunk_m=%d).",

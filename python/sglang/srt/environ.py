@@ -2945,6 +2945,15 @@ class Envs:
     SGLANG_MISTRAL5_OPT_INFRA = EnvBool(True)
     # PR 2a: SM90 persistent W4A16 MXFP4 fused MoE (decode + 2-CTA prefill + EP32K).
     SGLANG_MISTRAL5_OPT_MOE = EnvBool(True)
+    # PR 2b: SM90 distributed/EP & trunk fusions (Triton WideResidual/Router/ReLU^2,
+    #        Push-AR WideResidual, Latent RS/Row-Parallel fc2/DP MoE/AR+Norm,
+    #        Zero-Copy SP prefill, Dynamic NVLink EP Chunk Loan L=4, Static L2P).
+    SGLANG_MISTRAL5_OPT_DIST = EnvBool(True)
+    # Opt-in full-table replicated VocabParallelEmbedding (eliminates post-embed TP
+    # AllReduce on models without tied embeddings; active when OPT_DIST=1 and True).
+    SGLANG_OPT_REPLICATED_EMBEDDING = EnvBool(False)
+    # Optional static load-time EPLB permutation JSON path (active when OPT_DIST=1).
+    SGLANG_MISTRAL5_STATIC_EPLB_PATH = EnvStr("")
 
     # ===================================================================
     # Symmetric memory
