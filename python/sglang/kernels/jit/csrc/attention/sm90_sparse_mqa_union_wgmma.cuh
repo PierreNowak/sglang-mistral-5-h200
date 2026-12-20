@@ -21,10 +21,11 @@
 
 #pragma once
 
-#include <cuda_bf16.h>
-#include <cuda_runtime.h>
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/extra/c_env_api.h>
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
 
 namespace sglang::sm90_sparse_mqa_wgmma {
 
@@ -88,10 +89,7 @@ __device__ __forceinline__ void wgmma_ss_m64n128k16_bf16(float (&d)[64], u64 da,
   asm volatile(
       "{\n.reg .pred p;\nsetp.ne.b32 p, %64, 0;\n"
       "wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 {" SM90_MQA_OPS64 "}, %65, %66, p, 1, 1, 0, 0;\n}\n"
-      : SM90_MQA_R16("+f", d, 0),
-        SM90_MQA_R16("+f", d, 16),
-        SM90_MQA_R16("+f", d, 32),
-        SM90_MQA_R16("+f", d, 48)
+      : SM90_MQA_R16("+f", d, 0), SM90_MQA_R16("+f", d, 16), SM90_MQA_R16("+f", d, 32), SM90_MQA_R16("+f", d, 48)
       : "r"(acc), "l"(da), "l"(db));
 }
 __device__ __forceinline__ void wgmma_rs_m64n256k16_bf16_tn(float (&d)[128], const u32 (&a)[4], u64 db, int acc) {
@@ -169,7 +167,7 @@ __global__ __launch_bounds__(256, 1) void sparse_mqa_union_wgmma_kernel(
     if (tok0 < nq) {
       int h0 = h_base + (gr0 & 7);
       __nv_bfloat16* dst0 = o_ptr + (i64)(t0 + tok0) * so_t + (i64)h0 * so_h;
-      #pragma unroll
+#pragma unroll
       for (int j = 0; j < 32; ++j) {
         *reinterpret_cast<__nv_bfloat162*>(dst0 + j * 8 + c0) = zero2;
       }
@@ -177,7 +175,7 @@ __global__ __launch_bounds__(256, 1) void sparse_mqa_union_wgmma_kernel(
     if (tok1 < nq) {
       int h1 = h_base + (gr1 & 7);
       __nv_bfloat16* dst1 = o_ptr + (i64)(t0 + tok1) * so_t + (i64)h1 * so_h;
-      #pragma unroll
+#pragma unroll
       for (int j = 0; j < 32; ++j) {
         *reinterpret_cast<__nv_bfloat162*>(dst1 + j * 8 + c0) = zero2;
       }
@@ -185,7 +183,7 @@ __global__ __launch_bounds__(256, 1) void sparse_mqa_union_wgmma_kernel(
     return;
   }
 
-  #pragma unroll 4
+#pragma unroll 4
   for (int idx = tid; idx < kGH * 32; idx += 256) {
     int row = idx >> 5;
     int c16 = idx & 31;
@@ -214,7 +212,7 @@ __global__ __launch_bounds__(256, 1) void sparse_mqa_union_wgmma_kernel(
       int idx_val = (pos < ulen) ? uidx_ptr[ub + pos] : -1;
       sm.sBits[tid] = (idx_val >= 0) ? ubits_ptr[ub + pos] : 0;
     }
-    #pragma unroll
+#pragma unroll
     for (int it = 0; it < 16; ++it) {
       int r = warp_all + it * 8;
       int pos = k0 + r;
@@ -228,7 +226,7 @@ __global__ __launch_bounds__(256, 1) void sparse_mqa_union_wgmma_kernel(
   };
 
   auto issue_v = [&](const int (&r_idx)[16]) {
-    #pragma unroll
+#pragma unroll
     for (int it = 0; it < 16; ++it) {
       int r = warp_all + it * 8;
       int idx_val = r_idx[it];
@@ -265,10 +263,10 @@ __global__ __launch_bounds__(256, 1) void sparse_mqa_union_wgmma_kernel(
 
     float s[64];
     asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
-    #pragma unroll
+#pragma unroll
     for (int dt = 0; dt < 4; ++dt) {
       u32 bK = smem_u32(sm.sK[dt]);
-      #pragma unroll
+#pragma unroll
       for (int k = 0; k < 4; ++k) {
         wgmma_ss_m64n128k16_bf16(
             s, desc_sw128(baseQ[dt] + k * 32), desc_sw128(bK + k * 32), (dt == 0 && k == 0) ? 0 : 1);
@@ -278,7 +276,7 @@ __global__ __launch_bounds__(256, 1) void sparse_mqa_union_wgmma_kernel(
     asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
 
     float rm0 = -1e38f, rm1 = -1e38f;
-    #pragma unroll
+#pragma unroll
     for (int j = 0; j < 16; ++j) {
       int colA = j * 8 + c0;
       int bA = sm.sBits[colA];
@@ -311,7 +309,7 @@ __global__ __launch_bounds__(256, 1) void sparse_mqa_union_wgmma_kernel(
     if (m0_new != m0) {
       float re0 = (m0 < -1e30f) ? 0.0f : fast_exp2f(m0 - m0_safe);
       l0 *= re0;
-      #pragma unroll
+#pragma unroll
       for (int j = 0; j < 32; ++j) {
         o[j * 4 + 0] *= re0;
         o[j * 4 + 1] *= re0;
@@ -321,7 +319,7 @@ __global__ __launch_bounds__(256, 1) void sparse_mqa_union_wgmma_kernel(
     if (m1_new != m1) {
       float re1 = (m1 < -1e30f) ? 0.0f : fast_exp2f(m1 - m1_safe);
       l1 *= re1;
-      #pragma unroll
+#pragma unroll
       for (int j = 0; j < 32; ++j) {
         o[j * 4 + 2] *= re1;
         o[j * 4 + 3] *= re1;
@@ -331,7 +329,7 @@ __global__ __launch_bounds__(256, 1) void sparse_mqa_union_wgmma_kernel(
 
     float psum0 = 0.0f, psum1 = 0.0f;
     u32* p_u32 = reinterpret_cast<u32*>(s);
-    #pragma unroll
+#pragma unroll
     for (int k = 0; k < 8; ++k) {
       int j0 = k * 2, j1 = k * 2 + 1;
       float f00 = (s[j0 * 4 + 0] < -1e30f) ? 0.0f : fast_exp2f(s[j0 * 4 + 0] - m0_safe);
@@ -361,7 +359,7 @@ __global__ __launch_bounds__(256, 1) void sparse_mqa_union_wgmma_kernel(
     l1 += psum1;
 
     asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
-    #pragma unroll
+#pragma unroll
     for (int k = 0; k < 8; ++k) {
       u32 a[4] = {p_u32[k * 4 + 0], p_u32[k * 4 + 1], p_u32[k * 4 + 2], p_u32[k * 4 + 3]};
       wgmma_rs_m64n256k16_bf16_tn(o, a, desc_sw128_n256_bn128_mn(baseV + k * 2048), 1);
@@ -375,7 +373,7 @@ __global__ __launch_bounds__(256, 1) void sparse_mqa_union_wgmma_kernel(
   if (tok0 < nq) {
     int h0 = h_base + (gr0 & 7);
     __nv_bfloat16* dst0 = o_ptr + (i64)(t0 + tok0) * so_t + (i64)h0 * so_h;
-    #pragma unroll
+#pragma unroll
     for (int j = 0; j < 32; ++j) {
       __nv_bfloat162 v = __floats2bfloat162_rn(o[j * 4 + 0] * inv0, o[j * 4 + 1] * inv0);
       *reinterpret_cast<__nv_bfloat162*>(dst0 + j * 8 + c0) = v;
@@ -384,7 +382,7 @@ __global__ __launch_bounds__(256, 1) void sparse_mqa_union_wgmma_kernel(
   if (tok1 < nq) {
     int h1 = h_base + (gr1 & 7);
     __nv_bfloat16* dst1 = o_ptr + (i64)(t0 + tok1) * so_t + (i64)h1 * so_h;
-    #pragma unroll
+#pragma unroll
     for (int j = 0; j < 32; ++j) {
       __nv_bfloat162 v = __floats2bfloat162_rn(o[j * 4 + 2] * inv1, o[j * 4 + 3] * inv1);
       *reinterpret_cast<__nv_bfloat162*>(dst1 + j * 8 + c0) = v;

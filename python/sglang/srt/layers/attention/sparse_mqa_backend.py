@@ -519,13 +519,12 @@ class SparseMqaAttnBackend(AttentionBackend):
         if max_ctx is not None:
             cropped = max(INDEX_PAGE, -(-max_ctx // INDEX_PAGE) * INDEX_PAGE)
             score_width = min(score_width, cropped)
+        from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
         from sglang.srt.distributed.parallel_state import get_attn_tp_group
         from sglang.srt.layers.attention.dsa.utils import (
             _use_torch_mqa_logits,
             resolve_paged_mqa_logits_metadata_fn,
         )
-
-        from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
 
         metadata_fn = resolve_paged_mqa_logits_metadata_fn()
         schedules = []

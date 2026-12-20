@@ -18,7 +18,7 @@ from sglang.kernels.ops.attention.dsa.triton_sparse_mqa import (
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=60, suite="stage-b-test-small-1-gpu")
+register_cuda_ci(est_time=60, stage="stage-b", runner_config="small-1-gpu")
 
 HEAD_DIM = 256
 PAGE_SIZE = 64

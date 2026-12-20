@@ -660,7 +660,7 @@ __global__ void __launch_bounds__(256, 2) sparse_mqa_fp8_union_verify_attn_kerne
           S1[m_loc][ni][3] = 0.0f;
         }
       }
-      auto run_h16_slab = [&](int slab, float(&Sdst)[2][2][4]) {
+      auto run_h16_slab = [&](int slab, float (&Sdst)[2][2][4]) {
         const u32 kbase = smem_u32(&sm.sK[cur][qk_n0 + g][(((slab & 1) ? 4 : 0) + t) ^ ((g & 1) << 2)]);
         const u32 khi = (slab >= 2) ? 128u : 0u;
         const uint4 kraw0 = lds_u32x4(kbase + khi);

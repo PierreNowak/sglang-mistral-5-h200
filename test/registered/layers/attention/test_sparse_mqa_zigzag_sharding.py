@@ -17,6 +17,7 @@ from __future__ import annotations
 import unittest
 
 import torch
+
 from sglang.srt.layers.attention.sparse_mqa_backend import (
     _zigzag_reassemble_rows,
     _zigzag_row_ranges,
@@ -24,7 +25,7 @@ from sglang.srt.layers.attention.sparse_mqa_backend import (
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=45, suite="stage-b-test-small-1-gpu")
+register_cuda_ci(est_time=45, stage="stage-b", runner_config="small-1-gpu")
 
 
 class TestSparseMqaZigZagSharding(CustomTestCase):

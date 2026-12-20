@@ -1511,12 +1511,12 @@ def _get_cuda_cap_and_optin_smem(device: torch.device) -> tuple[tuple[int, int],
     if cached is None:
         props = torch.cuda.get_device_properties(idx)
         cap = (int(props.major), int(props.minor))
-        optin = int(
+        smem_optin = int(
             getattr(
                 props, "shared_memory_per_block_optin", props.shared_memory_per_block
             )
         )
-        cached = (cap, optin)
+        cached = (cap, smem_optin)
         _CUDA_CAP_SMEM_CACHE[idx] = cached
     return cached
 
