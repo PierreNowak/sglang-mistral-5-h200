@@ -124,14 +124,15 @@ class TestMistralLarge5DeterminismContract(CustomTestCase):
             _sparse_mqa_draft_extend_cg_enabled,
         )
 
+        class _StubTextModel(NemotronShortcutTextModel):
+            def __init__(self, cfg):
+                torch.nn.Module.__init__(self)
+                self.config = cfg
+
         m5_cfg = self._m5_config()
         nem4_cfg = self._nem4_config()
-        text_m5 = object.__new__(NemotronShortcutTextModel)
-        torch.nn.Module.__init__(text_m5)
-        text_m5.config = m5_cfg
-        text_nem4 = object.__new__(NemotronShortcutTextModel)
-        torch.nn.Module.__init__(text_nem4)
-        text_nem4.config = nem4_cfg
+        text_m5 = _StubTextModel(m5_cfg)
+        text_nem4 = _StubTextModel(nem4_cfg)
 
         def _hook_cfg(
             *,
@@ -152,13 +153,21 @@ class TestMistralLarge5DeterminismContract(CustomTestCase):
                 rl_on_policy_target=rl_target,
             )
 
-        direct_m5_pool = object.__new__(SparseMqaTokenToKVPool)
-        wrapped_full_attn_pool = object.__new__(HybridLinearKVPool)
-        wrapped_full_attn_pool.full_attention_pool = direct_m5_pool
-        wrapped_full_kv_pool = object.__new__(HybridLinearKVPool)
-        wrapped_full_kv_pool.full_kv_pool = direct_m5_pool
-        nem4_pool = object.__new__(HybridLinearKVPool)
-        nem4_pool.full_kv_pool = object()
+        class _StubSparseMqaPool(SparseMqaTokenToKVPool):
+            def __init__(self):
+                pass
+
+        class _StubHybridLinearKVPool(HybridLinearKVPool):
+            def __init__(self, **attrs):
+                for key, val in attrs.items():
+                    setattr(self, key, val)
+
+        direct_m5_pool = _StubSparseMqaPool()
+        wrapped_full_attn_pool = _StubHybridLinearKVPool(
+            full_attention_pool=direct_m5_pool
+        )
+        wrapped_full_kv_pool = _StubHybridLinearKVPool(full_kv_pool=direct_m5_pool)
+        nem4_pool = _StubHybridLinearKVPool(full_kv_pool=object())
 
         self.assertTrue(_is_mistral_large_5_kv_pool(direct_m5_pool))
         self.assertTrue(_is_mistral_large_5_kv_pool(wrapped_full_attn_pool))
