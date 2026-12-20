@@ -309,6 +309,55 @@ class TestMistralLarge5DeterminismContract(CustomTestCase):
                         )._defers_checkpoint(req, 4, 4)
                     )
 
+    def test_opt_moe_determinism_contract(self):
+        from sglang.kernels.ops.moe.sm90_mxfp4_w4a16_moe import can_use_sm90_mxfp4_xdec
+        from sglang.srt.layers.moe.utils import MoeA2ABackend
+
+        layer = SimpleNamespace(
+            moe_runner_config=SimpleNamespace(
+                is_gated=False,
+                activation="relu2",
+                gemm1_clamp_limit=16.0,
+                top_k=12,
+            ),
+            params_dtype=torch.bfloat16,
+            with_bias=False,
+            num_local_experts=128,
+            hidden_size=1024,
+            intermediate_size_per_partition=7168,
+        )
+
+        with (
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)),
+            patch(
+                "sglang.srt.layers.moe.utils.get_moe_a2a_backend",
+                return_value=MoeA2ABackend.NONE,
+            ),
+        ):
+            with (
+                _deterministic_exec_context(),
+                envs.SGLANG_MISTRAL5_OPT_MOE.override(True),
+            ):
+                self.assertTrue(can_use_sm90_mxfp4_xdec(layer))
+
+            with (
+                _deterministic_exec_context(),
+                envs.SGLANG_MISTRAL5_OPT_MOE.override(False),
+            ):
+                self.assertFalse(can_use_sm90_mxfp4_xdec(layer))
+
+            for label, det_flag, rl_target in _DETERMINISTIC_CASES:
+                with (
+                    self.subTest(mode=label),
+                    _deterministic_exec_context(
+                        enable_deterministic_inference=det_flag,
+                        rl_on_policy_target=rl_target,
+                    ),
+                    envs.SGLANG_MISTRAL5_OPT_MOE.override(True),
+                ):
+                    self.assertFalse(can_use_sm90_mxfp4_xdec(layer))
+
 
 if __name__ == "__main__":
     unittest.main()
