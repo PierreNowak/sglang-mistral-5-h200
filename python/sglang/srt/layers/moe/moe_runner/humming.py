@@ -27,6 +27,8 @@ from sglang.srt.layers.moe.moe_runner.base import (
     register_pre_permute,
 )
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
+from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
@@ -179,6 +181,12 @@ class HummingRunnerCore(MoeRunnerCore):
         self.is_gated = config.is_gated
         self.swiglu_limit = config.swiglu_limit
         self.gemm1_clamp_limit = config.gemm1_clamp_limit
+        self._use_triton_clamped_relu2 = (
+            bool(get_platform().is_sm90)
+            and self.gemm1_clamp_limit is not None
+            and envs.SGLANG_MISTRAL5_OPT_DIST.get()
+            and not batch_invariant_or_deterministic()
+        )
         self.layer: torch.nn.Module | None = None
         self.humming_gemm_configs = {}
         HummingRunnerCore.runner_cores[id(self)] = self
@@ -366,6 +374,13 @@ class HummingRunnerCore(MoeRunnerCore):
 
     def apply_activation(self, inputs: torch.Tensor, outputs: torch.Tensor):
         if self.activation == "relu2" and not self.is_gated:
+            if inputs.is_cuda and self._use_triton_clamped_relu2:
+                from sglang.kernels.ops.activation.clamped_relu2 import (
+                    clamped_relu2_triton,
+                )
+
+                clamped_relu2_triton(inputs, float(self.gemm1_clamp_limit), out=outputs)
+                return
             x = inputs.float()
             if self.gemm1_clamp_limit is not None:
                 limit = float(self.gemm1_clamp_limit)

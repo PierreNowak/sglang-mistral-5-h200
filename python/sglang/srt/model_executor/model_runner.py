@@ -1718,6 +1718,11 @@ class ModelRunner:
             self.model = finalize_weight_placement(
                 offloader=self.offloader, model=self.model
             )
+            from sglang.srt.layers.moe.ep_chunk_loan import (
+                finalize_ep_chunk_loan_managers,
+            )
+
+            finalize_ep_chunk_loan_managers()
 
         self.moe_skips_dp_pad_rows = resolve_moe_skips_dp_pad_rows(self.model)
         self.maybe_precompile_model_kernels_after_loading()
@@ -1929,6 +1934,12 @@ class ModelRunner:
 
     def weight_update_scope(self):
         """Select this runner's model values for weight restore, loading, and post-processing."""
+        if not self.is_draft_worker:
+            from sglang.srt.layers.moe.ep_chunk_loan import (
+                invalidate_ep_chunk_loan_managers,
+            )
+
+            invalidate_ep_chunk_loan_managers()
         return self.model_context()
 
     # Resolved here, once, only for a runner whose process installed no table
