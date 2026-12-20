@@ -8,6 +8,7 @@ from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.configs.mistral_large_5 import MISTRAL_LARGE_5_TEXT_MODEL_TYPE
 from sglang.srt.configs.nemotron_shortcut import TEXT_MODEL_TYPE
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -34,11 +35,15 @@ def apply_nemotron_shortcut_launch_defaults(server_args: Any) -> None:
             defaults["quantization"] = quantization
     moe_runner_backend = cfg.moe_runner_backend
     if moe_runner_backend == "auto":
-        # The experts' soft-clamped squared ReLU runs on CuTe-DSL (quantized) or
-        # Triton (BF16); auto would pick flashinfer_trtllm, which lacks it.
-        moe_runner_backend = (
-            "flashinfer_cutedsl" if quantization in _CUTEDSL_QUANTIZATIONS else "triton"
-        )
+        # The experts' soft-clamped squared ReLU runs on Humming (Hopper SM90
+        # MXFP4 W4A16), CuTe-DSL (Blackwell quantized), or Triton (BF16);
+        # auto would pick flashinfer_trtllm, which lacks it.
+        if quantization == "mistral5_mx" and get_platform().is_sm90:
+            moe_runner_backend = "humming"
+        elif quantization in _CUTEDSL_QUANTIZATIONS:
+            moe_runner_backend = "flashinfer_cutedsl"
+        else:
+            moe_runner_backend = "triton"
         defaults["moe_runner_backend"] = moe_runner_backend
     if is_mistral_large_5:
         defaults.update(_mistral_large_5_defaults(cfg, text_config))
@@ -79,6 +84,19 @@ def _mistral_large_5_defaults(cfg: Any, text_config: Any) -> dict:
     if cfg.page_size is None:
         # The index keys live in DeepGEMM's 64-token pages.
         defaults["page_size"] = 64
+    checkpoints_level = getattr(cfg, "hybrid_cache_checkpoints_level", 2)
+    if (
+        getattr(cfg, "mamba_max_states_per_path", None) is None
+        and (checkpoints_level is None or checkpoints_level == 2)
+        and get_platform().is_sm90
+        and envs.SGLANG_MISTRAL5_OPT_INFRA.get()
+        and not getattr(cfg, "enable_deterministic_inference", False)
+        and getattr(cfg, "rl_on_policy_target", None) is None
+    ):
+        # Keep a prompt-end Mamba checkpoint alongside the tail state under
+        # level 2 on SM90 Mistral 5 to preserve Turn-1 multi-turn prefix hits
+        # without level-3 per-chunk memory overhead or affecting Nemotron4.
+        defaults["mamba_max_states_per_path"] = 2
     return defaults
 
 
@@ -90,9 +108,12 @@ def _mtp_defaults(cfg: Any, text_config: Any, *, is_mistral_large_5: bool) -> di
     if cfg.speculative_draft_model_path is None:
         defaults["speculative_draft_model_path"] = cfg.model_path
     if cfg.speculative_moe_runner_backend is None:
-        defaults["speculative_moe_runner_backend"] = (
-            "flashinfer_cutedsl" if is_mistral_large_5 else "triton"
-        )
+        if is_mistral_large_5:
+            defaults["speculative_moe_runner_backend"] = (
+                "humming" if get_platform().is_sm90 else "flashinfer_cutedsl"
+            )
+        else:
+            defaults["speculative_moe_runner_backend"] = "triton"
     if (
         cfg.speculative_num_steps is None
         and cfg.speculative_eagle_topk is None

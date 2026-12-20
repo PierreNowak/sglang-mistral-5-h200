@@ -32,6 +32,7 @@ _BLOCK_THREADS = 1024
 _NUMEL_PER_THREAD = 8
 _MIN_BLOCKS = 4
 _MAX_BLOCKS = 32
+_FP32_MAX_SYMM_BYTES = 512 * 1024 * 1024
 
 
 # ------------------------------------------------------------------------------
@@ -248,7 +249,7 @@ def _blockwise_barrier(
             _wait_signal_acquire(wait_addrs)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["total_tokens", "hidden_offset"])
 def _all_gather_kernel_inner(
     input_ptr,
     multicast_ptr,
@@ -295,6 +296,45 @@ def _all_gather_kernel_inner(
     _blockwise_barrier(signal_pad_ptr, RANK, WORLD_SIZE, sem="acq_rel")
 
 
+@triton.jit(do_not_specialize=["total_chunks"])
+def _all_gather_dim0_kernel_inner(
+    input_ptr,
+    multicast_ptr,
+    signal_pad_ptr,
+    total_chunks,
+    BLOCK_SIZE: tl.constexpr,
+    RANK: tl.constexpr,
+    WORLD_SIZE: tl.constexpr,
+    SKIP_ENTRY_SYNC: tl.constexpr,
+) -> None:
+    """Gather contiguous ``[local_rows, cols]`` along dim 0 into ``[WORLD_SIZE * local_rows, cols]``."""
+    if SKIP_ENTRY_SYNC == 0:
+        _blockwise_barrier(signal_pad_ptr, RANK, WORLD_SIZE, sem="relaxed")
+        _sync_threads()
+
+    pid = tl.program_id(axis=0)
+    tid = _get_flat_tid()
+    block_start = pid * BLOCK_SIZE
+    total_chunks_i64 = total_chunks.to(tl.int64)
+    rank_chunk_offset = RANK * total_chunks_i64
+
+    while block_start < total_chunks:
+        chunk = block_start + tid
+        mask = chunk < total_chunks
+        chunk_i64 = chunk.to(tl.int64)
+        in_ptr = input_ptr.to(tl.pointer_type(tl.uint64)) + chunk_i64 * 2
+        out_ptr = (
+            multicast_ptr.to(tl.int64).to(tl.pointer_type(tl.uint64))
+            + (rank_chunk_offset + chunk_i64) * 2
+        )
+        x, y, z, w = _local_ld_128(in_ptr, mask)
+        _multimem_st_128(out_ptr, x, y, z, w, mask)
+        block_start += tl.num_programs(axis=0) * BLOCK_SIZE
+
+    _sync_threads()
+    _blockwise_barrier(signal_pad_ptr, RANK, WORLD_SIZE, sem="acq_rel")
+
+
 # ------------------------------------------------------------------------------
 # Public API
 # ------------------------------------------------------------------------------
@@ -311,6 +351,7 @@ class MultimemAllGatherState:
     comm_buff: torch.Tensor
     # Rendezvous handle; stable for the buffer's lifetime, resolved once.
     symm_mem_hdl: Any
+    dtype: torch.dtype = torch.bfloat16
 
 
 def create_state(
@@ -319,13 +360,21 @@ def create_state(
     max_tokens: int,
     hidden_size: int,
     device: torch.device | None = None,
+    dtype: torch.dtype = torch.bfloat16,
 ) -> MultimemAllGatherState:
     """Allocate and rendezvous the symmetric-memory buffer. Collective: call
     once outside CUDA-graph capture with identical args on every rank."""
     assert type(group) is dist.ProcessGroup, f"Expected ProcessGroup, got {type(group)}"
-    assert hidden_size % _NUMEL_PER_THREAD == 0, (
-        f"hidden_size={hidden_size} must be a multiple of {_NUMEL_PER_THREAD} "
-        f"bf16 for 16-byte multimem.st row alignment"
+    assert dtype in (
+        torch.bfloat16,
+        torch.float32,
+        torch.int32,
+    ), f"Only bfloat16, float32, and int32 are supported, got {dtype}"
+    elem_scale = dtype.itemsize // 2
+    bf16_hidden_size = hidden_size * elem_scale
+    assert bf16_hidden_size % _NUMEL_PER_THREAD == 0, (
+        f"hidden_size={hidden_size} ({dtype}) must be a multiple of "
+        f"{_NUMEL_PER_THREAD * 2} bytes for 16-byte multimem.st row alignment"
     )
     device = device or torch.device(f"cuda:{torch.cuda.current_device()}")
 
@@ -334,7 +383,7 @@ def create_state(
     symm_mem.set_signal_pad_size(max(symm_mem.get_signal_pad_size(), pad_bytes))
     with torch.inference_mode(False), torch.no_grad():
         comm_buff = symm_mem.empty(
-            (max_tokens, hidden_size), dtype=torch.bfloat16, device=device
+            (max_tokens, bf16_hidden_size), dtype=torch.bfloat16, device=device
         )
     hdl = symm_mem.rendezvous(comm_buff, group=group)
     assert hdl.rank == rank_in_group, (
@@ -347,9 +396,10 @@ def create_state(
         world_size=group.size(),
         device=device,
         max_token_num=max_tokens,
-        hidden_dim=hidden_size,
+        hidden_dim=bf16_hidden_size,
         comm_buff=comm_buff,
         symm_mem_hdl=hdl,
+        dtype=dtype,
     )
 
 
@@ -371,7 +421,11 @@ def all_gather_inner(
     ``tp_hidden_dim`` is the gathered width ``H``. Returns a clone when ``safe``,
     else a view into the symmetric buffer (valid until the next collective)."""
     world_size = state.world_size
-    assert hidden_states.dtype == torch.bfloat16, "Only bfloat16 is supported"
+    assert hidden_states.dtype in (
+        torch.bfloat16,
+        torch.float32,
+        torch.int32,
+    ), f"Only bfloat16, float32, and int32 are supported, got {hidden_states.dtype}"
     assert hidden_states.is_contiguous(), "hidden_states must be contiguous"
     assert hidden_states.data_ptr() % 16 == 0, (
         f"hidden_states.data_ptr()={hex(hidden_states.data_ptr())} must be "
@@ -380,15 +434,9 @@ def all_gather_inner(
     assert tp_hidden_dim % world_size == 0, (
         f"tp_hidden_dim={tp_hidden_dim} must be divisible by world_size={world_size}"
     )
+    orig_dtype = hidden_states.dtype
+    elem_scale = orig_dtype.itemsize // 2
     local_hidden = tp_hidden_dim // world_size
-    assert local_hidden % _NUMEL_PER_THREAD == 0, (
-        f"per-rank hidden shard ({local_hidden}) must be a multiple of "
-        f"{_NUMEL_PER_THREAD} bf16"
-    )
-    assert tp_hidden_dim <= state.hidden_dim, (
-        f"comm buffer too narrow: tp_hidden_dim={tp_hidden_dim} > "
-        f"state.hidden_dim={state.hidden_dim}"
-    )
     total_tokens, in_hidden = hidden_states.shape
     assert in_hidden == local_hidden, (
         f"input hidden ({in_hidden}) != this rank's shard ({local_hidden})"
@@ -396,20 +444,35 @@ def all_gather_inner(
     assert total_tokens <= state.max_token_num, (
         f"total_tokens={total_tokens} exceeds max_token_num={state.max_token_num}"
     )
+    bf16_input = (
+        hidden_states.view(torch.bfloat16)
+        if orig_dtype != torch.bfloat16
+        else hidden_states
+    )
+    bf16_local_hidden = local_hidden * elem_scale
+    bf16_tp_hidden = tp_hidden_dim * elem_scale
+    assert bf16_local_hidden % _NUMEL_PER_THREAD == 0, (
+        f"per-rank hidden shard ({local_hidden} {orig_dtype}) must be a multiple of "
+        f"{_NUMEL_PER_THREAD * 2} bytes"
+    )
+    assert bf16_tp_hidden <= state.hidden_dim, (
+        f"comm buffer too narrow: tp_hidden_dim={bf16_tp_hidden} bf16 > "
+        f"state.hidden_dim={state.hidden_dim}"
+    )
 
-    hidden_offset = local_hidden * state.rank_in_group
+    hidden_offset = bf16_local_hidden * state.rank_in_group
     symm_mem_hdl = state.symm_mem_hdl
     num_blocks, block_size, num_warps, numel_per_thread = _launch_config(
-        total_tokens * local_hidden
+        total_tokens * bf16_local_hidden
     )
     grid = (num_blocks, 1, 1)
     _all_gather_kernel_inner[grid](
-        input_ptr=hidden_states,
+        input_ptr=bf16_input,
         multicast_ptr=symm_mem_hdl.multicast_ptr,
         signal_pad_ptr=symm_mem_hdl.signal_pad_ptrs_dev,
         total_tokens=total_tokens,
         hidden_offset=hidden_offset,
-        LOCAL_HIDDEN=local_hidden,
+        LOCAL_HIDDEN=bf16_local_hidden,
         TOTAL_HIDDEN=state.hidden_dim,
         BLOCK_SIZE=block_size,
         NUMEL_PER_THREAD=numel_per_thread,
@@ -418,7 +481,61 @@ def all_gather_inner(
         SKIP_ENTRY_SYNC=1 if skip_entry_sync else 0,
         num_warps=num_warps,
     )
-    output = state.comm_buff[:total_tokens, :tp_hidden_dim]
+    output = state.comm_buff[:total_tokens, :bf16_tp_hidden]
+    if orig_dtype != torch.bfloat16:
+        output = output.view(orig_dtype)
+    return output.clone() if safe else output
+
+
+def all_gather_dim0(
+    state: MultimemAllGatherState,
+    x: torch.Tensor,
+    skip_entry_sync: bool = False,
+    safe: bool = True,
+) -> torch.Tensor:
+    """Gather ``[local_rows, cols]`` along dim 0 into ``[world_size * local_rows, cols]``."""
+    world_size = state.world_size
+    assert x.dtype in (
+        torch.bfloat16,
+        torch.float32,
+        torch.int32,
+    ), f"Only bfloat16, float32, and int32 are supported, got {x.dtype}"
+    assert x.is_contiguous(), "x must be contiguous"
+    assert x.data_ptr() % 16 == 0, (
+        f"x.data_ptr()={hex(x.data_ptr())} must be 16-byte aligned for 128-bit multimem.st"
+    )
+    orig_dtype = x.dtype
+    elem_scale = orig_dtype.itemsize // 2
+    local_rows, cols = x.shape
+    bf16_local_numel = local_rows * cols * elem_scale
+    assert bf16_local_numel % _NUMEL_PER_THREAD == 0, (
+        f"local payload ({bf16_local_numel * 2} bytes) must be a multiple of "
+        f"{_NUMEL_PER_THREAD * 2} bytes"
+    )
+    total_bf16_numel = bf16_local_numel * world_size
+    assert total_bf16_numel <= state.comm_buff.numel(), (
+        f"comm buffer too small: need {total_bf16_numel} bf16 elems, "
+        f"have {state.comm_buff.numel()}"
+    )
+    bf16_input = x.view(torch.bfloat16) if orig_dtype != torch.bfloat16 else x
+    total_chunks = bf16_local_numel // _NUMEL_PER_THREAD
+    symm_mem_hdl = state.symm_mem_hdl
+    num_blocks, block_size, num_warps, _ = _launch_config(bf16_local_numel)
+    _all_gather_dim0_kernel_inner[(num_blocks, 1, 1)](
+        input_ptr=bf16_input,
+        multicast_ptr=symm_mem_hdl.multicast_ptr,
+        signal_pad_ptr=symm_mem_hdl.signal_pad_ptrs_dev,
+        total_chunks=total_chunks,
+        BLOCK_SIZE=block_size,
+        RANK=symm_mem_hdl.rank,
+        WORLD_SIZE=symm_mem_hdl.world_size,
+        SKIP_ENTRY_SYNC=1 if skip_entry_sync else 0,
+        num_warps=num_warps,
+    )
+    flat_out = state.comm_buff.view(-1)[:total_bf16_numel]
+    output = (
+        flat_out.view(orig_dtype) if orig_dtype != torch.bfloat16 else flat_out
+    ).view(world_size * local_rows, cols)
     return output.clone() if safe else output
 
 
@@ -511,6 +628,24 @@ class MultimemAllGatherer:
                 )
                 self._state = None
 
+    @staticmethod
+    def _dtype_supported(dtype: torch.dtype) -> bool:
+        """Support BF16 always and FP32 when not in deterministic/batch-invariant mode.
+
+        Unrelated models (including Nemotron4) only call ``MultimemAllGatherer``
+        with BF16; Mistral 5's Sparse-MQA and FP32 ``LogitsProcessor`` callers
+        additionally gate themselves on ``SGLANG_MISTRAL5_OPT_SPARSE_MQA``.
+        """
+        if dtype == torch.bfloat16:
+            return True
+        if dtype == torch.float32:
+            from sglang.srt.layers.quantization.mxfp8_input import (
+                batch_invariant_or_deterministic,
+            )
+
+            return not batch_invariant_or_deterministic()
+        return False
+
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         state = self._state
         if state is self._UNINIT:
@@ -520,12 +655,13 @@ class MultimemAllGatherer:
         if (
             state is not None
             and state is not self._UNINIT
-            and x.dtype == torch.bfloat16
+            and x.dtype == state.dtype
             and x.dim() == 2
             and x.is_contiguous()
             and 0 < x.shape[0] <= state.max_token_num
             and x.data_ptr() % 16 == 0
-            and x.shape[-1] * state.world_size <= state.hidden_dim
+            and x.shape[-1] * (x.element_size() // 2) * state.world_size
+            <= state.hidden_dim
         ):
             return all_gather_inner(
                 state,
@@ -544,26 +680,27 @@ class MultimemAllGatherer:
         return self._state is self._UNINIT
 
     def prebuild(self, *, hidden_size: int, dtype: torch.dtype) -> bool:
-        """Build the bf16 state outside graph capture; True when built.
+        """Build the bf16/fp32 state outside graph capture; True when built.
         Other dtypes disable it, as ``_build`` does."""
         if self._state is not self._UNINIT:
             return False
-        if dtype != torch.bfloat16:
+        if not self._dtype_supported(dtype):
             self._state = None
             return False
-        self._state = self._create_state(hidden_size=hidden_size)
+        self._state = self._create_state(hidden_size=hidden_size, dtype=dtype)
         return self._state is not None
 
     def _build(self, x: torch.Tensor):
-        if x.dim() != 2 or x.dtype != torch.bfloat16:
+        if x.dim() != 2 or not self._dtype_supported(x.dtype):
             return None
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             # Can't allocate under capture; retry later.
             return self._UNINIT
-        return self._create_state(hidden_size=x.shape[-1])
+        return self._create_state(hidden_size=x.shape[-1], dtype=x.dtype)
 
-    def _create_state(self, *, hidden_size: int):
-        if hidden_size % _NUMEL_PER_THREAD != 0:
+    def _create_state(self, *, hidden_size: int, dtype: torch.dtype = torch.bfloat16):
+        elem_scale = dtype.itemsize // 2
+        if (hidden_size * elem_scale) % _NUMEL_PER_THREAD != 0:
             return None
         try:
             from sglang.srt.distributed.parallel_state import get_tp_group
@@ -571,11 +708,18 @@ class MultimemAllGatherer:
             tp_group = get_tp_group()
             if tp_group.world_size <= 1:
                 return None
+            max_tokens = self._max_tokens
+            if dtype == torch.float32:
+                row_bytes = hidden_size * tp_group.world_size * dtype.itemsize
+                if row_bytes <= 0:
+                    return None
+                max_tokens = min(max_tokens, max(1, _FP32_MAX_SYMM_BYTES // row_bytes))
             state = create_state(
                 group=tp_group.device_group,
                 rank_in_group=tp_group.rank_in_group,
-                max_tokens=self._max_tokens,
+                max_tokens=max_tokens,
                 hidden_size=hidden_size * tp_group.world_size,
+                dtype=dtype,
             )
             if state.symm_mem_hdl.multicast_ptr == 0:
                 # No multicast for this world size / arch; multimem.st would

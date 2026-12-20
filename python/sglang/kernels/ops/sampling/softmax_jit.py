@@ -326,6 +326,7 @@ def softmax(
     logits: torch.Tensor,
     temperatures: Optional[torch.Tensor] = None,
     *,
+    min_ps: Optional[torch.Tensor] = None,
     rows_per_request: int = 1,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
@@ -334,8 +335,8 @@ def softmax(
 
     Rows must be whole aligned vectors (``vocab`` and the row stride multiples of 8 fp32 on
     Blackwell, 4 on Hopper; a 32 / 16 B aligned base), as every mainstream vocabulary is;
-    anything else raises. ``temperatures`` holds one positive value per request (``rows //
-    rows_per_request`` of them, any shape that flattens to that).
+    anything else raises. ``temperatures`` and optional ``min_ps`` each hold one value per
+    request (``rows // rows_per_request`` of them, any shape that flattens to that).
     """
     if out is None:
         out = torch.empty_like(logits, dtype=torch.float32)
@@ -343,7 +344,9 @@ def softmax(
     cluster_size, module = _precompile(logits.dtype, vocab_size)(num_rows)
     if temperatures is not None:
         temperatures = temperatures.view(-1)
-    module.softmax(logits, out, temperatures, rows_per_request, cluster_size)
+    if min_ps is not None:
+        min_ps = min_ps.view(-1)
+    module.softmax(logits, out, temperatures, min_ps, rows_per_request, cluster_size)
     return out
 
 

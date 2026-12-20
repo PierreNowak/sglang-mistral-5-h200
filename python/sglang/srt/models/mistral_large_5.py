@@ -23,7 +23,9 @@ quantized to E4M3 here.
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from array import array
 from collections.abc import Iterable
 from dataclasses import fields
@@ -55,12 +57,17 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.nemotron_shortcut import (
     NemotronShortcutModel,
     _check_parallel_layout,
+    finalize_wide_residual,
     gdp_head_sharded_params,
     load_nemotron_shortcut_weight,
     nemotron_shortcut_expert_params_mapping,
+    use_replicated_embedding,
     warn_unloaded_params,
 )
-from sglang.srt.models.nemotron_shortcut_mtp import NemotronShortcutMTPLayer
+from sglang.srt.models.nemotron_shortcut_mtp import (
+    NemotronShortcutMTPLayer,
+    maybe_build_fp8_shadow_lm_head,
+)
 from sglang.srt.models.pixtral import (
     PATCH_MERGE,
     PatchMerger,
@@ -406,6 +413,73 @@ class MistralLarge5ForConditionalGeneration(nn.Module):
             },
         )
 
+    def post_load_weights(self) -> None:
+        finalize_wide_residual(self)
+
+    @classmethod
+    def get_model_config_for_expert_location(cls, config):
+        from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+
+        text_config = config.get_text_config()
+        return ModelConfigForExpertLocation(
+            num_layers=text_config.num_hidden_layers,
+            num_logical_experts=text_config.n_routed_experts,
+            num_groups=getattr(text_config, "n_group", None),
+        )
+
+
+_STATIC_EPLB_EXPERT_RE = re.compile(
+    r"^(model\.language_model\.layers\.(\d+)\.moe\.experts\.)(\d+)(\..+)$"
+)
+_STATIC_EPLB_GATE_RE = re.compile(
+    r"^model\.language_model\.layers\.(\d+)\.moe\.gate\.(weight|weight_scale|e_score_correction_bias)$"
+)
+
+
+def _load_static_eplb_permutation(
+    num_layers: int, num_experts: int
+) -> Optional[tuple[dict[int, torch.Tensor], dict[int, list[int]]]]:
+    """Load a 1-to-1 per-layer physical_to_logical_map for zero-runtime-cost
+    EPLB: permutes router rows and expert slots at load time so the router
+    directly emits balanced physical expert IDs with zero runtime LUT."""
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.quantization.mxfp8_input import (
+        batch_invariant_or_deterministic,
+    )
+
+    if not envs.SGLANG_MISTRAL5_OPT_DIST.get() or batch_invariant_or_deterministic():
+        return None
+    path = envs.SGLANG_MISTRAL5_STATIC_EPLB_PATH.get().strip()
+    if not path:
+        return None
+    with open(path, "r") as f:
+        data = json.load(f)
+    p2l = data["physical_to_logical_map"] if isinstance(data, dict) else data
+    if len(p2l) != num_layers:
+        raise ValueError(
+            f"Static EPLB map has {len(p2l)} layers, expected {num_layers} ({path})"
+        )
+    perm_t: dict[int, torch.Tensor] = {}
+    inv_perm: dict[int, list[int]] = {}
+    expected = list(range(num_experts))
+    for layer_id, row in enumerate(p2l):
+        if len(row) != num_experts or sorted(row) != expected:
+            raise ValueError(
+                f"Static EPLB layer {layer_id} is not a 1-to-1 permutation of 0..{num_experts - 1}"
+            )
+        perm_t[layer_id] = torch.tensor(row, dtype=torch.long)
+        inv = [0] * num_experts
+        for phys_id, logical_id in enumerate(row):
+            inv[logical_id] = phys_id
+        inv_perm[layer_id] = inv
+    logger.info(
+        "Loaded zero-cost static load-time EPLB permutation (%d layers, %d experts) from %s.",
+        num_layers,
+        num_experts,
+        path,
+    )
+    return perm_t, inv_perm
+
 
 def _load_mistral_large_5_weights(
     model: nn.Module,
@@ -420,6 +494,13 @@ def _load_mistral_large_5_weights(
         text_config.n_routed_experts
     )
     head_sharded = gdp_head_sharded_params(model, text_config)
+    static_eplb = (
+        None
+        if mapper.mtp
+        else _load_static_eplb_permutation(
+            text_config.num_hidden_layers, text_config.n_routed_experts
+        )
+    )
     loaded: set[str] = set()
     for name, tensor in weights:
         if name.startswith(_VISION_PREFIXES):
@@ -428,6 +509,19 @@ def _load_mistral_large_5_weights(
                 loaded.add("vision." + name)
             continue
         for mapped, mapped_tensor in mapper.map(name, tensor):
+            if static_eplb is not None:
+                perm_t, inv_perm = static_eplb
+                m_gate = _STATIC_EPLB_GATE_RE.match(mapped)
+                if m_gate is not None:
+                    lid = int(m_gate.group(1))
+                    idx = perm_t[lid].to(mapped_tensor.device)
+                    mapped_tensor = mapped_tensor.index_select(0, idx)
+                else:
+                    m_exp = _STATIC_EPLB_EXPERT_RE.match(mapped)
+                    if m_exp is not None:
+                        prefix, lid_s, eid_s, suffix = m_exp.groups()
+                        phys_id = inv_perm[int(lid_s)][int(eid_s)]
+                        mapped = f"{prefix}{phys_id}{suffix}"
             load_nemotron_shortcut_weight(
                 params_dict,
                 mapped,
@@ -438,6 +532,7 @@ def _load_mistral_large_5_weights(
             )
     mapper.finish()
     warn_unloaded_params(params_dict, loaded)
+    finalize_wide_residual(model)
 
 
 # ---------------------------------------------------------------------------
@@ -464,10 +559,12 @@ class MistralLarge5MTP(nn.Module):
         self.text_config = text_config
         self.quant_config = quant_config
         self.image_token_id = config.image_token_index
+        rep_embed = use_replicated_embedding(text_config)
         self.embed_tokens = VocabParallelEmbedding(
             text_config.vocab_size,
             text_config.hidden_size,
             # Must match the target's layout: set_embed_and_head shares its weight.
+            enable_tp=not rep_embed,
             use_attn_tp_group=is_dp_attention_enabled(),
             prefix=add_prefix("embed_tokens", prefix),
         )
@@ -479,6 +576,7 @@ class MistralLarge5MTP(nn.Module):
         )
         # Adopted from the target in set_lm_head_from_target.
         self.lm_head: Optional[nn.Module] = None
+        self.draft_lm_head: Optional[nn.Module] = None
         self.logits_processor = LogitsProcessor(text_config)
 
     @torch.no_grad()
@@ -503,20 +601,27 @@ class MistralLarge5MTP(nn.Module):
         hidden_states = self.mtp(
             input_embeds, forward_batch.spec_info.hidden_states, forward_batch
         )
-        return self.logits_processor(
-            input_ids, hidden_states, self.lm_head, forward_batch
-        )
+        head = self.draft_lm_head if self.draft_lm_head is not None else self.lm_head
+        return self.logits_processor(input_ids, hidden_states, head, forward_batch)
 
     def get_embed_and_head(self):
         return self.embed_tokens.weight, None
 
     def set_embed_and_head(self, embed, head):
+        if embed.shape != self.embed_tokens.weight.shape:
+            raise ValueError(
+                f"Target/draft embed_tokens shape mismatch: target={tuple(embed.shape)} "
+                f"vs draft={tuple(self.embed_tokens.weight.shape)}"
+            )
         del self.embed_tokens.weight
         self.embed_tokens.weight = embed
         torch.cuda.empty_cache()
 
     def set_lm_head_from_target(self, target_lm_head: nn.Module) -> None:
         self.lm_head = target_lm_head
+        self.draft_lm_head = maybe_build_fp8_shadow_lm_head(
+            target_lm_head, existing=self.draft_lm_head
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
         params_dict = {
@@ -534,6 +639,9 @@ class MistralLarge5MTP(nn.Module):
             ),
             vision_params={},
         )
+
+    def post_load_weights(self) -> None:
+        finalize_wide_residual(self)
 
 
 EntryClass = [MistralLarge5ForConditionalGeneration, MistralLarge5MTP]

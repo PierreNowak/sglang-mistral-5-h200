@@ -59,13 +59,16 @@ def accepts_mxfp8_deepgemm_input(linear, qm=None) -> bool:
 
 
 def batch_invariant_or_deterministic() -> bool:
-    """The batch-invariant mode or ``--enable-deterministic-inference``."""
+    """The batch-invariant mode, ``--enable-deterministic-inference``, or ``--rl-on-policy-target``."""
     if is_batch_invariant_mode_enabled():
         return True
     # Kernel tests and offline tools run without a published exec config.
     if not get_context().is_config_namespace_published("exec"):
         return False
-    return get_exec().deterministic.enable_deterministic_inference
+    det = get_exec().deterministic
+    return bool(
+        det.enable_deterministic_inference or det.rl_on_policy_target is not None
+    )
 
 
 def deepgemm_pair_takes_flashinfer() -> bool:

@@ -233,12 +233,17 @@ def _resolve_transformer_layer_model(model: torch.nn.Module) -> torch.nn.Module:
         layer_model = getattr(model, "language_model", model)
 
     seen = set()
-    while not hasattr(layer_model, "layers") and hasattr(layer_model, "model"):
+    while not hasattr(layer_model, "layers"):
         obj_id = id(layer_model)
         if obj_id in seen:
             break
         seen.add(obj_id)
-        layer_model = layer_model.model
+        if hasattr(layer_model, "model"):
+            layer_model = layer_model.model
+        elif hasattr(layer_model, "language_model"):
+            layer_model = layer_model.language_model
+        else:
+            break
 
     if not hasattr(layer_model, "layers"):
         raise RuntimeError(

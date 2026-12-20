@@ -54,6 +54,11 @@ constexpr Config tuned_config(uint32_t n, uint32_t k_blocks, uint32_t tokens) {
     return tokens > 8 ? Config{16, 1, 1, true, 1, true} : Config{16, 1, 1, false, 1, true};
   }
   if (n == 6144 && k_blocks == 16) return {8, 1, 1, true, 3, false};  // o_proj (TP8), no PDL launch as above
+  // Mistral 5 Nano SM90 block-FP8 trunk shapes (K=3072 -> k_blocks=24): keep 8 warps/CTA
+  // (256 threads) so register pressure stays low instead of default_config's 24-warp CTA.
+  if (n == 12288 && k_blocks == 24) return {8, 1, 2, false, 2, true};                // dense ffn up_proj
+  if ((n == 4096 || n == 4608) && k_blocks == 24) return {8, 1, 1, false, 2, true};  // shared up / qkv_proj
+  if (n == 512 && k_blocks == 24) return {8, 3, 1, false, 1, true};                  // indexer wq_b
   return default_config(k_blocks);
 }
 

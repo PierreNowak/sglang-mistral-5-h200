@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import torch
@@ -92,8 +93,16 @@ class RadixLinearAttention(nn.Module):
         mixed_qkv: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,
+        *,
+        overlap_packed: Optional[torch.Tensor] = None,
+        overlap_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         is_extend = forward_batch.forward_mode.is_extend()
+        has_overlap = (
+            overlap_packed is not None
+            and overlap_out is not None
+            and getattr(self, "_overlap_moe", None) is not None
+        )
         if (
             is_in_prefill_graph_scope()
             and is_extend
@@ -112,12 +121,26 @@ class RadixLinearAttention(nn.Module):
                 dtype=mixed_qkv.dtype,
                 device=mixed_qkv.device,
             )
-            if is_in_breakable_cuda_graph() and _linear_extend_in_graph():
-                _linear_attention_with_output_impl(
-                    mixed_qkv, a, b, output, self, forward_batch
+            if (
+                has_overlap
+                and not is_in_full_prefill_graph()
+                and not (is_in_breakable_cuda_graph() and _linear_extend_in_graph())
+            ):
+                self._eager_linear_attention_with_overlap(
+                    mixed_qkv, a, b, output, overlap_packed, overlap_out
                 )
             else:
-                self._eager_linear_attention(mixed_qkv, a, b, output)
+                if is_in_breakable_cuda_graph() and _linear_extend_in_graph():
+                    _linear_attention_with_output_impl(
+                        mixed_qkv, a, b, output, self, forward_batch
+                    )
+                else:
+                    self._eager_linear_attention(mixed_qkv, a, b, output)
+                if has_overlap:
+                    # Full prefill graph fallback: keep sequential MoE capture-safe.
+                    self._overlap_moe.run_sp_routed_unpack_and_xdec(
+                        overlap_packed, out=overlap_out
+                    )
             return output
 
         # Target verify rebuilds query_start_loc from the physical padded input,
@@ -130,6 +153,36 @@ class RadixLinearAttention(nn.Module):
             if should_trim_padded_extend
             else None
         )
+        if has_overlap:
+            with _gdp_chunk_h_overlap_scope(
+                attention_layer=self,
+                forward_batch=forward_batch,
+                overlap_packed=overlap_packed,
+                overlap_out=overlap_out,
+            ):
+                if real_num_tokens is not None and real_num_tokens < mixed_qkv.shape[0]:
+                    output = torch.empty(
+                        (1, mixed_qkv.shape[0], self.num_v_heads, self.head_v_dim),
+                        dtype=mixed_qkv.dtype,
+                        device=mixed_qkv.device,
+                    )
+                    _linear_attention_with_output_impl(
+                        mixed_qkv=mixed_qkv,
+                        a=a,
+                        b=b,
+                        output=output,
+                        attention_layer=self,
+                        forward_batch=forward_batch,
+                    )
+                    return output
+                return get_attn_backend().forward(
+                    layer=self,
+                    forward_batch=forward_batch,
+                    mixed_qkv=mixed_qkv,
+                    a=a,
+                    b=b,
+                )
+
         if real_num_tokens is not None and real_num_tokens < mixed_qkv.shape[0]:
             # DP synchronization may append physical rows beyond the logical varlen
             # layout; compute its real prefix, then restore the downstream shape.
@@ -160,6 +213,89 @@ class RadixLinearAttention(nn.Module):
     def _eager_linear_attention(self, mixed_qkv, a, b, output):
         forward_batch = get_forward_batch()
         _linear_attention_with_output_impl(mixed_qkv, a, b, output, self, forward_batch)
+
+    @eager_on_graph
+    def _eager_linear_attention_with_overlap(
+        self, mixed_qkv, a, b, output, overlap_packed, overlap_out
+    ):
+        forward_batch = get_forward_batch()
+        with _gdp_chunk_h_overlap_scope(
+            attention_layer=self,
+            forward_batch=forward_batch,
+            overlap_packed=overlap_packed,
+            overlap_out=overlap_out,
+        ):
+            _linear_attention_with_output_impl(
+                mixed_qkv, a, b, output, self, forward_batch
+            )
+
+
+@contextmanager
+def _gdp_chunk_h_overlap_scope(
+    *,
+    attention_layer: RadixLinearAttention,
+    forward_batch: ForwardBatch,
+    overlap_packed: torch.Tensor,
+    overlap_out: torch.Tensor,
+):
+    """Install one-shot chunk_h callbacks to overlap unpack+moe_prefill on alt_stream.
+
+    Runs strictly in eager mode (or inside a Breakable CUDA Graph eager break),
+    never inside CUDA graph capture. All streams join before returning so
+    downstream captured segments and collectives remain strictly stream-ordered.
+    """
+    moe = attention_layer._overlap_moe
+    dev = overlap_packed.device
+    alt = moe.get_overlap_alt_stream(dev)
+    ev_fork = torch.cuda.Event()
+    ev_moe = torch.cuda.Event()
+    state = {"launched": False, "joined": False}
+    num_token_non_padded = forward_batch.moe_num_token_non_padded()
+    if hasattr(moe, "prepare_sp_routed_loan_on_main_stream"):
+        moe.prepare_sp_routed_loan_on_main_stream(
+            overlap_packed, num_token_non_padded=num_token_non_padded
+        )
+
+    def _on_before_chunk_h() -> None:
+        # Record fork BEFORE launching chunk_h so alt_stream does not wait on
+        # chunk_h, while launching chunk_h FIRST on cur lets its 32 CTAs claim
+        # SMs before persistent moe_prefill enters the hardware work queue.
+        ev_fork.record(torch.cuda.current_stream(dev))
+
+    def _on_after_chunk_h() -> None:
+        with torch.cuda.stream(alt):
+            alt.wait_event(ev_fork)
+            moe.run_sp_routed_unpack_and_xdec(
+                overlap_packed,
+                out=overlap_out,
+                num_token_non_padded=num_token_non_padded,
+            )
+            ev_moe.record(alt)
+        if not torch.cuda.is_current_stream_capturing():
+            overlap_packed.record_stream(alt)
+            overlap_out.record_stream(alt)
+        state["launched"] = True
+
+    forward_batch._gdp_chunk_h_overlap = (_on_before_chunk_h, _on_after_chunk_h)
+    exc_raised = False
+    try:
+        yield
+    except BaseException:
+        exc_raised = True
+        raise
+    finally:
+        forward_batch._gdp_chunk_h_overlap = None
+        if state["launched"] and not state["joined"]:
+            torch.cuda.current_stream(dev).wait_event(ev_moe)
+            state["joined"] = True
+        elif not exc_raised and not state["launched"]:
+            moe.run_sp_routed_unpack_and_xdec(
+                overlap_packed,
+                out=overlap_out,
+                num_token_non_padded=num_token_non_padded,
+            )
+        if hasattr(moe, "_pending_loan_ctx"):
+            moe._pending_loan_ctx = None
 
 
 def _linear_attention_with_output_impl(

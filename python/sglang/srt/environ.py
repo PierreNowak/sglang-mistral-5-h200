@@ -2938,6 +2938,35 @@ class Envs:
     SGLANG_OPT_ERNIE5_5_FUSE_INEXACT = EnvBool(True)
 
     # ===================================================================
+    # Nemotron Shortcut / Mistral 5 (Hopper SM90)
+    # ===================================================================
+    # PR 1: SM90 model infra (MXFP8 exact W8A16, tiny_gemm, breakable prefill CG,
+    #       draft_extend CG, CUDA graph push-flush, Mamba prompt-end checkpoint).
+    SGLANG_MISTRAL5_OPT_INFRA = EnvBool(True)
+    # PR 2a: SM90 persistent W4A16 MXFP4 fused MoE (decode + 2-CTA prefill + EP32K).
+    SGLANG_MISTRAL5_OPT_MOE = EnvBool(True)
+    # PR 2b: SM90 distributed/EP & trunk fusions (Triton WideResidual/Router/ReLU^2,
+    #        Push-AR WideResidual, Latent RS/Row-Parallel fc2/DP MoE/AR+Norm,
+    #        Zero-Copy SP prefill, Dynamic NVLink EP Chunk Loan L=4, Static L2P).
+    SGLANG_MISTRAL5_OPT_DIST = EnvBool(True)
+    # PR 3: SM90 GDP kernels & overlap (CUDA intra prefill, fused prep/conv/in_proj,
+    #       cu_seqlens_cpu, Verify Replay v2 / WY-TC / Auto-PDL / V-split / Arena,
+    #       SP A2A out_proj, chunk_h-first GDP-MoE prefill overlap).
+    SGLANG_MISTRAL5_OPT_GDP = EnvBool(True)
+    # PR 4: SM90 Sparse-MQA & Indexer (CUDA FP8 union verify + bitplane, WGMMA union
+    #       prefill, contiguous gather, fused indexer/store, dsv4 topk_v2, zig-zag
+    #       TP indexer sharding, FP32/dim-0 multimem AG).
+    SGLANG_MISTRAL5_OPT_SPARSE_MQA = EnvBool(True)
+    # PR 5: Speculative sampling (cross-arch vocab-parallel sharded verify & draft
+    #       proposal, draft-only Fp8ShadowLMHead, SM90 cluster softmax_jit + min_p).
+    SGLANG_MISTRAL5_OPT_SPEC_SAMPLING = EnvBool(True)
+    # Opt-in full-table replicated VocabParallelEmbedding (eliminates post-embed TP
+    # AllReduce on models without tied embeddings; active when OPT_DIST=1 and True).
+    SGLANG_OPT_REPLICATED_EMBEDDING = EnvBool(False)
+    # Optional static load-time EPLB permutation JSON path (active when OPT_DIST=1).
+    SGLANG_MISTRAL5_STATIC_EPLB_PATH = EnvStr("")
+
+    # ===================================================================
     # Symmetric memory
     # ===================================================================
     SGLANG_SYMM_MEM_PREALLOC_GB_SIZE = EnvInt(-1)

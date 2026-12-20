@@ -93,6 +93,7 @@ struct SoftmaxParams {
   const void* input;          // InT[rows][input_stride]
   float* output;              // may alias `input` when InT is float
   const float* temperatures;  // nullptr, or one per `rows_per_request` rows
+  const float* min_ps;        // nullptr, or one per `rows_per_request` rows
   int64_t input_stride;
   int64_t output_stride;
   uint32_t num_vecs;  // vocab_size / kVecSize; exact, the launcher rejects a remainder
@@ -143,7 +144,9 @@ __global__ __launch_bounds__(kSoftmaxThreads, kSoftmaxBlocksPerSM<kSoftmaxThread
   using in_vec_t = AlignedVector<packed_t<InT>, kVecSize / 2>;
 
   __shared__ SoftmaxStats s_pool[kMaxPoolSize];
+  __shared__ SoftmaxStats s_kept_pool[kMaxPoolSize];
   __shared__ uint64_t s_bar;
+  __shared__ uint64_t s_bar2;
 
   const auto tx = threadIdx.x;
   const auto warp_id = tx / kWarpSize;
@@ -157,6 +160,10 @@ __global__ __launch_bounds__(kSoftmaxThreads, kSoftmaxBlocksPerSM<kSoftmaxThread
     if (tx == 0) {
       ptx::mbar_init(&s_bar, 1);
       ptx::mbar_arrive_expect_tx(&s_bar, pool_size * sizeof(SoftmaxStats));
+      if (params.min_ps != nullptr) {
+        ptx::mbar_init(&s_bar2, 1);
+        ptx::mbar_arrive_expect_tx(&s_bar2, pool_size * sizeof(SoftmaxStats));
+      }
       ptx::fence_mbarrier_init_cluster();
     }
     ptx::barrier_cluster_arrive_relaxed();
@@ -249,16 +256,58 @@ __global__ __launch_bounds__(kSoftmaxThreads, kSoftmaxBlocksPerSM<kSoftmaxThread
     lane_max = fmaxf(lane_max, partials[j].max);
   }
   const auto row_max = warp::reduce_max(lane_max);
-  float lane_sum = 0.0f;
+  const bool row_empty = row_max == kNegInf;
+  const float min_p = params.min_ps == nullptr ? 0.0f : params.min_ps[row / params.rows_per_request];
+  float scale;
+  if (min_p > 0.0f && !row_empty) {
+    // Unnormalized probability relative to row_max: p_i / p_max = exp2((z_i - row_max)).
+    // Thresholding `wx < min_p` is algebraically equivalent to `p_i < min_p * p_max`.
+    const float warp_rel = empty ? 0.0f : ptx::ex2_approx(base - row_max);
+    float thr_kept_sum = 0.0f;
 #pragma unroll
-  for (uint32_t j = 0; j < kPerLane; ++j) {
-    lane_sum += partials[j].sum * ptx::ex2_approx(partials[j].max - row_max);
-  }
-  const auto row_sum = warp::reduce_sum(lane_sum);
+    for (uint32_t n = 0; n < kVecsPerThread; ++n) {
+#pragma unroll
+      for (uint32_t i = 0; i < kVecSize / 2; ++i) {
+        auto& [x, y] = vecs[n][i];
+        const float wx = x * warp_rel;
+        const float wy = y * warp_rel;
+        x = (wx < min_p) ? 0.0f : wx;
+        y = (wy < min_p) ? 0.0f : wy;
+        thr_kept_sum += x + y;
+      }
+    }
+    const auto kept_warp = SoftmaxStats{0.0f, warp::reduce_sum(thr_kept_sum)};
+    if constexpr (kUseCluster) {
+      if (lane_id < cluster_size) {
+        const auto slot = ptx::to_shared(&s_kept_pool[rank * kNumWarps + warp_id]);
+        const auto bar = ptx::to_shared(&s_bar2);
+        ptx::st_async_v2(ptx::mapa_shared(slot, lane_id), kept_warp, ptx::mapa_shared(bar, lane_id));
+      }
+      ptx::mbar_wait_parity_acquire_cta(&s_bar2, 0);
+    } else {
+      if (lane_id == 0) s_kept_pool[warp_id] = kept_warp;
+      __syncthreads();
+    }
+    float kept_lane_sum = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < kPerLane; ++j) {
+      const auto slot = j * kWarpSize + lane_id;
+      kept_lane_sum += slot < pool_size ? s_kept_pool[slot].sum : 0.0f;
+    }
+    const auto kept_row_sum = warp::reduce_sum(kept_lane_sum);
+    scale = 1.0f / kept_row_sum;
+  } else {
+    float lane_sum = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < kPerLane; ++j) {
+      lane_sum += partials[j].sum * ptx::ex2_approx(partials[j].max - row_max);
+    }
+    const auto row_sum = warp::reduce_sum(lane_sum);
 
-  // `exp2(e - log2(sum))` would round the frame off the one the sum was taken in; keep the multiply.
-  // An empty warp holds zeros and its 2^(0 - row_max) may overflow, so it scales by 0.
-  const auto scale = empty ? 0.0f : ptx::ex2_approx(base - row_max) / row_sum;
+    // `exp2(e - log2(sum))` would round the frame off the one the sum was taken in; keep the multiply.
+    // An empty warp holds zeros and its 2^(0 - row_max) may overflow, so it scales by 0.
+    scale = empty ? 0.0f : ptx::ex2_approx(base - row_max) / row_sum;
+  }
   const auto output = params.output + params.output_stride * row;
 #pragma unroll
   for (uint32_t n = 0; n < kVecsPerThread; ++n) {
@@ -290,6 +339,7 @@ struct SoftmaxKernel {
   run(tvm::ffi::TensorView input,
       tvm::ffi::TensorView output,
       tvm::ffi::Optional<tvm::ffi::TensorView> temperatures,
+      tvm::ffi::Optional<tvm::ffi::TensorView> min_ps,
       uint32_t rows_per_request,
       uint32_t cluster_size) {
     using namespace host;
@@ -336,11 +386,25 @@ struct SoftmaxKernel {
       temperature_ptr = static_cast<const float*>(temperatures.value().data_ptr());
     }
 
+    auto min_p_ptr = static_cast<const float*>(nullptr);
+    if (min_ps.has_value()) {
+      auto num_requests = SymbolicSize{"num_requests_min_p"};
+      TensorMatcher({num_requests})  //
+          .with_strides({1})
+          .with_device<kDLCUDA>(device_)
+          .with_dtype<float>()
+          .verify(min_ps.value());
+      CHECK_HOST(num_requests.unwrap() * rows_per_request == num_rows)
+          << "softmax: " << num_requests.unwrap() << " min_ps x " << rows_per_request << " != " << num_rows << " rows";
+      min_p_ptr = static_cast<const float*>(min_ps.value().data_ptr());
+    }
+
     const auto device = device_.unwrap();
     const auto params = SoftmaxParams{
         .input = input.data_ptr(),
         .output = static_cast<float*>(output.data_ptr()),
         .temperatures = temperature_ptr,
+        .min_ps = min_p_ptr,
         .input_stride = input.stride(0),
         .output_stride = output.stride(0),
         .num_vecs = vocab_size / kVecSize,

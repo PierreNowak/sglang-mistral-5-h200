@@ -12,8 +12,30 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
 from sglang.srt.utils.device import get_device_core_count
+
+
+@cache_once
+def _jit_sm90_conv_window_scatter():
+    return load_jit(
+        "sm90_conv_window_scatter",
+        cuda_files=["mamba/sm90_conv_window_scatter.cuh"],
+        cuda_wrappers=[
+            (
+                "run_w3_s6",
+                "sglang::sm90_conv_scatter::Sm90ConvWindowScatter::run_w3_s6",
+            ),
+            (
+                "run_w3_transposed",
+                "sglang::sm90_conv_scatter::Sm90ConvWindowScatter::run_w3_transposed",
+            ),
+        ],
+    )
+
+
+_conv_sm90_meta_cache: dict = {}
 
 
 def _require_entry_contiguous(
@@ -336,6 +358,182 @@ def _prepare_src_rows(src: torch.Tensor | None, steps: torch.Tensor) -> torch.Te
             f"source indices length mismatch: {src.shape=} vs {steps.shape=}"
         )
     return src.to(torch.int32).contiguous()
+
+
+@triton.jit
+def _fused_mamba_state_scatter_dual_kernel(
+    src_ptr,
+    dst_ptr,
+    dst1_indices_ptr,
+    step1_indices_ptr,
+    dst2_indices_ptr,
+    step2_indices_ptr,
+    src_indices_ptr,
+    elem_per_entry: tl.constexpr,
+    src_layer_stride,
+    src_req_stride,
+    src_step_stride,
+    dst_layer_stride,
+    dst_req_stride,
+    src_req_size,
+    src_step_size,
+    dst_req_size,
+    HAS_TRACK: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    CHUNKS: tl.constexpr,
+):
+    """Coarse-grid dual scatter: commits accepted SSM state and optional
+    radix-cache track snapshot in one kernel launch (32x fewer CTAs)."""
+    pid_req = tl.program_id(0)
+    pid_layer = tl.program_id(1).to(tl.int64)
+    pid_block = tl.program_id(2).to(tl.int64)
+
+    step1 = tl.load(step1_indices_ptr + pid_req).to(tl.int64)
+    dst1 = tl.load(dst1_indices_ptr + pid_req).to(tl.int64)
+    src_idx = tl.load(src_indices_ptr + pid_req).to(tl.int64)
+    v1 = (
+        (step1 >= 0)
+        & (step1 < src_step_size)
+        & (dst1 >= 0)
+        & (dst1 < dst_req_size)
+        & (src_idx >= 0)
+        & (src_idx < src_req_size)
+    )
+    if HAS_TRACK:
+        step2 = tl.load(step2_indices_ptr + pid_req).to(tl.int64)
+        dst2 = tl.load(dst2_indices_ptr + pid_req).to(tl.int64)
+        v2 = (
+            (step2 >= 0)
+            & (step2 < src_step_size)
+            & (dst2 >= 0)
+            & (dst2 < dst_req_size)
+            & (src_idx >= 0)
+            & (src_idx < src_req_size)
+        )
+    else:
+        step2 = -1
+        dst2 = -1
+        v2 = False
+
+    if (not v1) & (not v2):
+        return
+
+    src_base = pid_layer * src_layer_stride + src_idx * src_req_stride
+    dst_layer_off = pid_layer * dst_layer_stride
+    base_elem = pid_block * (BLOCK_SIZE * CHUNKS)
+    same_step = v1 & v2 & (step1 == step2)
+
+    for c in tl.static_range(CHUNKS):
+        offsets = base_elem + c * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < elem_per_entry
+        if same_step:
+            data = tl.load(
+                src_ptr + src_base + step1 * src_step_stride + offsets, mask=mask
+            )
+            tl.store(
+                dst_ptr + dst_layer_off + dst1 * dst_req_stride + offsets,
+                data,
+                mask=mask,
+            )
+            tl.store(
+                dst_ptr + dst_layer_off + dst2 * dst_req_stride + offsets,
+                data,
+                mask=mask,
+            )
+        else:
+            if v1:
+                data1 = tl.load(
+                    src_ptr + src_base + step1 * src_step_stride + offsets, mask=mask
+                )
+                tl.store(
+                    dst_ptr + dst_layer_off + dst1 * dst_req_stride + offsets,
+                    data1,
+                    mask=mask,
+                )
+            if v2:
+                data2 = tl.load(
+                    src_ptr + src_base + step2 * src_step_stride + offsets, mask=mask
+                )
+                tl.store(
+                    dst_ptr + dst_layer_off + dst2 * dst_req_stride + offsets,
+                    data2,
+                    mask=mask,
+                )
+
+
+def fused_mamba_state_scatter_dual_with_mask(
+    dst: torch.Tensor,
+    src: torch.Tensor,
+    dst1_indices_raw: torch.Tensor,
+    step1_indices_raw: torch.Tensor,
+    dst2_indices_raw: torch.Tensor | None = None,
+    step2_indices_raw: torch.Tensor | None = None,
+    src_indices_raw: torch.Tensor | None = None,
+):
+    total_requests = step1_indices_raw.shape[0]
+    if total_requests == 0:
+        return
+    if (
+        dst2_indices_raw is not None
+        and step2_indices_raw is not None
+        and step2_indices_raw.shape[0] != total_requests
+    ):
+        fused_mamba_state_scatter_with_mask(
+            dst, src, dst1_indices_raw, step1_indices_raw, src_indices_raw
+        )
+        fused_mamba_state_scatter_with_mask(
+            dst, src, dst2_indices_raw, step2_indices_raw, src_indices_raw
+        )
+        return
+
+    num_layers = dst.shape[0]
+    src_req_size = src.shape[1]
+    src_step_size = src.shape[2]
+    dst_req_size = dst.shape[1]
+    elem_per_entry = dst.numel() // (dst.shape[0] * dst.shape[1])
+
+    dst1 = dst1_indices_raw.to(torch.int32).contiguous()
+    st1 = step1_indices_raw.to(torch.int32).contiguous()
+    src_rows = _prepare_src_rows(src_indices_raw, st1)
+    has_track = dst2_indices_raw is not None and step2_indices_raw is not None
+    if has_track:
+        dst2 = dst2_indices_raw.to(torch.int32).contiguous()
+        st2 = step2_indices_raw.to(torch.int32).contiguous()
+    else:
+        dst2, st2 = dst1, st1
+
+    _require_entry_contiguous(dst, 2, "fused_mamba_state_scatter_dual_with_mask")
+    _require_entry_contiguous(src, 3, "fused_mamba_state_scatter_dual_with_mask", "src")
+
+    block_size = 4096
+    chunks = 8 if elem_per_entry >= 32768 else 1
+    grid = (
+        total_requests,
+        num_layers,
+        triton.cdiv(elem_per_entry, block_size * chunks),
+    )
+    _fused_mamba_state_scatter_dual_kernel[grid](
+        src,
+        dst,
+        dst1,
+        st1,
+        dst2,
+        st2,
+        src_rows,
+        elem_per_entry,
+        src.stride(0),
+        src.stride(1),
+        src.stride(2),
+        dst.stride(0),
+        dst.stride(1),
+        src_req_size,
+        src_step_size,
+        dst_req_size,
+        HAS_TRACK=has_track,
+        BLOCK_SIZE=block_size,
+        CHUNKS=chunks,
+        num_warps=8,
+    )
 
 
 def fused_mamba_state_scatter_with_mask(
@@ -753,7 +951,7 @@ def fused_conv_window_scatter_multi(
     if n1 + n2 == 0:
         return
 
-    BLOCK_SIZE = 1024
+    BLOCK_SIZE = 4096
     key = tuple(
         (dst.data_ptr(), src.data_ptr())
         + tuple(src.stride())
@@ -799,6 +997,83 @@ def fused_conv_window_scatter_multi(
         idx2, st2 = idx1, st1
 
     dst0, src0 = pairs[0]
+    if (
+        dst0.is_cuda
+        and dst0.dtype == torch.bfloat16
+        and all(dst.shape[3] == 3 for dst, _ in pairs)
+        and torch.cuda.get_device_capability(dst0.device)[0] >= 9
+    ):
+        is_w3_s6 = all(src.stride(4) == 1 and src.stride(3) == 6 for _, src in pairs)
+        is_w3_trans = (not is_w3_s6) and all(src.stride(3) == 1 for _, src in pairs)
+        if is_w3_s6 or is_w3_trans:
+            mode = 0 if is_w3_s6 else 1
+            sm90_key = (mode, key)
+            sm90_cached = _conv_sm90_meta_cache.get(sm90_key)
+            if sm90_cached is None:
+                tile_d = 1024 if is_w3_s6 else 2048
+                s_rows = []
+                blk = 0
+                for dst, src in pairs:
+                    d_len = dst.shape[2]
+                    stride_aux = src.stride(3) if is_w3_s6 else src.stride(4)
+                    s_rows.append(
+                        [
+                            src.data_ptr(),
+                            dst.data_ptr(),
+                            d_len,
+                            src.stride(0),
+                            src.stride(1),
+                            src.stride(2),
+                            stride_aux,
+                            dst.stride(0),
+                            dst.stride(1),
+                            blk,
+                        ]
+                    )
+                    blk += triton.cdiv(d_len, tile_d)
+                sm90_cached = (make_ptr_table(s_rows, device=dst0.device), blk)
+                _conv_sm90_meta_cache.clear()
+                _conv_sm90_meta_cache[sm90_key] = sm90_cached
+            sm90_meta, sm90_blks = sm90_cached
+            i1 = idx1 if idx1.dtype == torch.int64 else idx1.to(torch.int64)
+            s1 = st1 if st1.dtype == torch.int64 else st1.to(torch.int64)
+            i2 = idx2 if idx2.dtype == torch.int64 else idx2.to(torch.int64)
+            s2 = st2 if st2.dtype == torch.int64 else st2.to(torch.int64)
+            mod = _jit_sm90_conv_window_scatter()
+            if is_w3_s6:
+                mod.run_w3_s6(
+                    sm90_meta,
+                    i1,
+                    s1,
+                    i2,
+                    s2,
+                    n1,
+                    n2,
+                    dst0.shape[0],
+                    sm90_blks,
+                    len(pairs),
+                    src0.shape[1],
+                    src0.shape[2],
+                    dst0.shape[1],
+                )
+            else:
+                mod.run_w3_transposed(
+                    sm90_meta,
+                    i1,
+                    s1,
+                    i2,
+                    s2,
+                    n1,
+                    n2,
+                    dst0.shape[0],
+                    sm90_blks,
+                    len(pairs),
+                    src0.shape[1],
+                    src0.shape[2],
+                    dst0.shape[1],
+                )
+            return
+
     grid = (n1 + n2, dst0.shape[0], total_blocks)
     _fused_conv_window_scatter_multi_kernel[grid](
         meta,
@@ -814,6 +1089,7 @@ def fused_conv_window_scatter_multi(
         META_COLS=_CONV_MULTI_META_COLS,
         BLOCK_SIZE=BLOCK_SIZE,
         CONTIGUOUS=contiguous,
+        num_warps=8,
     )
 
 
@@ -835,22 +1111,33 @@ def scatter_mamba_states_after_mtp_verify(
     intermediate_state_cache = mamba_caches.intermediate_ssm
 
     if ssm_states.numel() > 0 and not skip_ssm:
-        fused_mamba_state_scatter_with_mask(
-            ssm_states,
-            intermediate_state_cache,
-            state_indices_tensor,
-            last_correct_step_indices,
-            src_indices_raw,
-        )
-        if mamba_track_indices is not None:
-            assert mamba_steps_to_track is not None
-            fused_mamba_state_scatter_with_mask(
+        if ssm_states.is_cuda and intermediate_state_cache.is_cuda:
+            fused_mamba_state_scatter_dual_with_mask(
                 ssm_states,
                 intermediate_state_cache,
+                state_indices_tensor,
+                last_correct_step_indices,
                 mamba_track_indices,
                 mamba_steps_to_track,
                 src_indices_raw,
             )
+        else:
+            fused_mamba_state_scatter_with_mask(
+                ssm_states,
+                intermediate_state_cache,
+                state_indices_tensor,
+                last_correct_step_indices,
+                src_indices_raw,
+            )
+            if mamba_track_indices is not None:
+                assert mamba_steps_to_track is not None
+                fused_mamba_state_scatter_with_mask(
+                    ssm_states,
+                    intermediate_state_cache,
+                    mamba_track_indices,
+                    mamba_steps_to_track,
+                    src_indices_raw,
+                )
 
     scatter_conv_windows_after_mtp_verify(
         mamba_caches,

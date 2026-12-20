@@ -569,6 +569,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     mamba_cow_src_indices: Optional[torch.Tensor] = None
     mamba_cow_dst_indices: Optional[torch.Tensor] = None
     mamba_clear_indices: Optional[torch.Tensor] = None
+    # Transient one-shot (on_before_chunk_h, on_after_chunk_h) callbacks for
+    # overlapping GDP chunk_h with shortcut routed MoE on an auxiliary stream.
+    _gdp_chunk_h_overlap: Optional[Any] = None
 
     # For input embeddings
     input_embeds: Optional[torch.Tensor] = None

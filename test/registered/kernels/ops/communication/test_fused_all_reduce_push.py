@@ -504,5 +504,77 @@ def test_sandwich_norm(rows, top_k, next_norm, cluster_size, transport):
     _check(outs, refs)
 
 
+@pytest.mark.parametrize("rows", [1, 4, 64])
+@pytest.mark.parametrize("hidden", [3072, 5632])
+@pytest.mark.parametrize("stream_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("read2", [False, True])
+def test_wide_residual(rows, hidden, stream_dtype, read2):
+    """Multi-GPU parity test for Mistral 5 fused push AR + WideResidual (FP32 & BF16 streams)."""
+    from sglang.kernels.ops.layernorm.nemotron_shortcut_wide_residual import (
+        wide_residual_write_and_read_rmsnorm_triton,
+    )
+    from sglang.srt.layers.communication.ar_fusion import get_cluster_size
+
+    _, comm = _init()
+    num_streams = 3
+    max_forget = 0.2
+    two_shot = rows >= TWO_SHOT_MIN_ROWS
+    partial = _rand(rows, hidden)
+    streams = _rand(rows, num_streams * hidden, same=True).to(stream_dtype)
+    write_logit = torch.tensor([0.3, -0.4, 0.7], dtype=torch.float32, device="cuda")
+    ret_logit = torch.tensor([1.1, 0.2, -0.5], dtype=torch.float32, device="cuda")
+    r1_logit = torch.tensor([0.2, 0.6, -0.3], dtype=torch.float32, device="cuda")
+    r2_logit = torch.tensor([-0.1, 0.4, 0.9], dtype=torch.float32, device="cuda")
+    write_scale = (2.0 * torch.sigmoid(write_logit)).contiguous()
+    retention = (1.0 - max_forget * torch.sigmoid(-ret_logit)).contiguous()
+    r1_fac = torch.sigmoid(r1_logit).contiguous()
+    r2_fac = torch.sigmoid(r2_logit).contiguous() if read2 else None
+    w1 = _gamma(hidden)
+    w2 = (2 - _gamma(hidden).float()).bfloat16() if read2 else None
+
+    out_streams, out1, q1, sf1, out2 = fused_all_reduce.push.all_reduce_wide_residual(
+        comm.obj,
+        partial,
+        streams.clone(),
+        write_scale,
+        retention,
+        r1_fac,
+        w1,
+        EPS,
+        cluster_size=get_cluster_size(hidden),
+        two_shot=two_shot,
+        read_weight2=r2_fac,
+        norm_weight2=w2,
+        eps2=EPS,
+        store_normed1=True,
+        quantize1=False,
+        inplace=True,
+    )
+    assert q1 is None and sf1 is None
+
+    reduced = _all_reduce(partial)
+    ref_streams, ref_out1, ref_out2 = wide_residual_write_and_read_rmsnorm_triton(
+        streams=streams.clone(),
+        update=reduced,
+        num_streams=num_streams,
+        write_logit=write_logit,
+        retention_logit=ret_logit,
+        max_forget=max_forget,
+        r1_logit=r1_logit,
+        w1=w1,
+        eps1=EPS,
+        r2_logit=r2_logit if read2 else None,
+        w2=w2,
+        eps2=EPS,
+    )
+    atol = 2e-2 if stream_dtype == torch.bfloat16 else 1e-4
+    torch.testing.assert_close(out_streams, ref_streams, atol=atol, rtol=atol)
+    torch.testing.assert_close(out1, ref_out1, atol=2e-2, rtol=2e-2)
+    if read2:
+        torch.testing.assert_close(out2, ref_out2, atol=2e-2, rtol=2e-2)
+    else:
+        assert out2 is None
+
+
 if __name__ == "__main__":
     multigpu_pytest_main(__name__, __file__, num_gpus=(4,))
