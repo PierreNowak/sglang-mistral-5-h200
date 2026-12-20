@@ -19,6 +19,7 @@ import unittest
 from unittest import mock
 
 import torch
+
 from sglang.kernels.ops.attention.gdp_verify_replay import (
     _use_sm90_gdp_cuda,
     commit_gdp_replay_fold_all_layers,
@@ -27,7 +28,7 @@ from sglang.kernels.ops.attention.gdp_verify_replay import (
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=60, suite="stage-b-test-small-1-gpu")
+register_cuda_ci(est_time=60, stage="stage-b", runner_config="small-1-gpu")
 
 
 def _fp64_verify_ref(
@@ -625,9 +626,13 @@ class TestGdpVerifyReplayV2(CustomTestCase):
         from types import SimpleNamespace
 
         from sglang.srt.layers.attention.linear.gdp_backend import GDPAttnBackend
-        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+        from sglang.srt.model_executor.forward_mode import ForwardMode
 
-        backend = GDPAttnBackend.__new__(GDPAttnBackend)
+        class _StubGDPAttnBackend(GDPAttnBackend):
+            def __init__(self):
+                pass
+
+        backend = _StubGDPAttnBackend()
         captured: dict[str, torch.Tensor] = {}
 
         def _fake_verify(layer, forward_batch, mixed_qkv, a, b):

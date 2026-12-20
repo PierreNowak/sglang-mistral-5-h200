@@ -17,6 +17,7 @@ from __future__ import annotations
 import unittest
 
 import torch
+
 from sglang.kernels.ops.attention.gdp_conv_split import (
     causal_conv1d_update_gdp_split,
 )

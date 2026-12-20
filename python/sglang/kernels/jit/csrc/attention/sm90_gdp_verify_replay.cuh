@@ -264,10 +264,10 @@ __global__ void gdp_verify_readonly_kernel(
           d = fmaf(st[j].w, kv[j].w, d);
         }
         const float kv_mem = subwarp_sum<kSub>(d);
-        const float v_val =
-            __bfloat162float(rv_ptr
-                                 [static_cast<int64_t>(inter_row) * srv_r + static_cast<int64_t>(t) * srv_t +
-                                  static_cast<int64_t>(s) * srv_n + static_cast<int64_t>(hid) * srv_h + v_row]);
+        const float v_val = __bfloat162float(
+            rv_ptr
+                [static_cast<int64_t>(inter_row) * srv_r + static_cast<int64_t>(t) * srv_t +
+                 static_cast<int64_t>(s) * srv_n + static_cast<int64_t>(hid) * srv_h + v_row]);
         const float delta = (v_val - kv_mem) * sm_beta[t][s];
 #pragma unroll
         for (int j = 0; j < kNVec; ++j) {

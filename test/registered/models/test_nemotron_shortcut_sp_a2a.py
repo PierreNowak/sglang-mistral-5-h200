@@ -21,6 +21,7 @@ from unittest import mock
 
 import torch
 import torch.nn.functional as F
+
 from sglang.srt.layers.layernorm_sp import reduce_scatter_token_rows
 from sglang.srt.layers.linear import RowParallelLinear
 from sglang.srt.models.nemotron_shortcut import (
@@ -30,7 +31,7 @@ from sglang.srt.models.nemotron_shortcut import (
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=15, suite="stage-b-test-small-1-gpu")
+register_cuda_ci(est_time=15, stage="stage-b", runner_config="small-1-gpu")
 
 
 class _MockTPGroup:
@@ -130,15 +131,21 @@ class TestNemotronShortcutSpA2A(CustomTestCase):
         world_size = 2
         h_dim, k_local = 128, 32
 
-        mixer = NemotronShortcutGDPMixer.__new__(NemotronShortcutGDPMixer)
-        torch.nn.Module.__init__(mixer)
+        class _StubGDPMixer(NemotronShortcutGDPMixer):
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+
+        class _StubRowParallelLinear(RowParallelLinear):
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+
+        mixer = _StubGDPMixer()
         mixer._is_mistral_large_5 = True
         mixer._out_tp_size = world_size
         mixer._out_proj_full_weight = None
         mixer._out_proj_tp_group = None
 
-        out_proj = RowParallelLinear.__new__(RowParallelLinear)
-        torch.nn.Module.__init__(out_proj)
+        out_proj = _StubRowParallelLinear()
         w_r0 = torch.ones((h_dim, k_local), dtype=torch.bfloat16, device=dev)
         w_r1 = torch.full((h_dim, k_local), 2.0, dtype=torch.bfloat16, device=dev)
         out_proj.weight = torch.nn.Parameter(w_r0.clone(), requires_grad=False)

@@ -26,10 +26,11 @@
 #ifndef SGLANG_SM90_GDP_INTRA_CUH_
 #define SGLANG_SM90_GDP_INTRA_CUH_
 
-#include <cuda_bf16.h>
-#include <cuda_runtime.h>
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/extra/c_env_api.h>
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
 
 namespace sglang {
 namespace sm90_gdp_intra {
@@ -51,8 +52,8 @@ __device__ __forceinline__ int sw128_off(int r, int c8) {
   return (r * 8 + (c8 ^ (r & 7))) * 8;
 }
 __device__ __forceinline__ u64 desc_sw128(u32 smem_addr) {
-  return static_cast<u64>((smem_addr & 0x3FFFFu) >> 4) | (static_cast<u64>(1u) << 16) |
-         (static_cast<u64>(64u) << 32) | (static_cast<u64>(1u) << 62);
+  return static_cast<u64>((smem_addr & 0x3FFFFu) >> 4) | (static_cast<u64>(1u) << 16) | (static_cast<u64>(64u) << 32) |
+         (static_cast<u64>(1u) << 62);
 }
 __device__ __forceinline__ void cp_async_cg_16(u32 smem_dst, const void* gmem_src, bool pred) {
   if (pred) {
@@ -65,8 +66,9 @@ __device__ __forceinline__ void cp_async_cg_16(u32 smem_dst, const void* gmem_sr
 #define SGLANG_GDP_R4(c, a, i) c(a[i]), c(a[i + 1]), c(a[i + 2]), c(a[i + 3])
 #define SGLANG_GDP_R16(c, a, i) \
   SGLANG_GDP_R4(c, a, i), SGLANG_GDP_R4(c, a, i + 4), SGLANG_GDP_R4(c, a, i + 8), SGLANG_GDP_R4(c, a, i + 12)
-#define SGLANG_GDP_OPS32 \
-  "%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31"
+#define SGLANG_GDP_OPS32                                                                                               \
+  "%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30," \
+  "%31"
 
 template <int TA, int TB>
 __device__ __forceinline__ void wgmma_ss_m64n64k16_bf16(float (&d)[32], u64 da, u64 db, int acc) {
@@ -85,22 +87,13 @@ __device__ __forceinline__ u32 f2tf32(float x) {
   return r;
 }
 
-__device__ __forceinline__ void mma_m16n8k8_tf32(
-    float (&d)[4], const u32 (&a)[4], const u32 (&b)[2], const float (&c)[4]) {
+__device__ __forceinline__ void
+mma_m16n8k8_tf32(float (&d)[4], const u32 (&a)[4], const u32 (&b)[2], const float (&c)[4]) {
   asm volatile(
       "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};"
       : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
-      : "r"(a[0]),
-        "r"(a[1]),
-        "r"(a[2]),
-        "r"(a[3]),
-        "r"(b[0]),
-        "r"(b[1]),
-        "f"(c[0]),
-        "f"(c[1]),
-        "f"(c[2]),
-        "f"(c[3]));
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
 }
 
 __device__ __forceinline__ void warp_mm16_tc(
@@ -159,8 +152,8 @@ struct SmemLayout {
   __align__(128) __nv_bfloat16 sAi[64 * 64];    //  8 KB
   union {
     struct {
-      __align__(16) float sA[64 * kLDA];        // 17,408 B
-      __align__(16) float sTmp[4][16 * kLDT];   //  5,120 B
+      __align__(16) float sA[64 * kLDA];       // 17,408 B
+      __align__(16) float sTmp[4][16 * kLDT];  //  5,120 B
     } solve;
     __align__(128) __nv_bfloat16 sOut[2][64 * 72];
   } u;
@@ -430,15 +423,7 @@ __global__ __launch_bounds__(128, 4) void sm90_gdp_intra_n3_kernel(
         true);
   } else if (warp == 2) {
     warp_mm16_tc(
-        sm.u.solve.sTmp[2],
-        kLDT,
-        &sm.u.solve.sA[32 * kLDA + 16],
-        kLDA,
-        sm.u.solve.sTmp[3],
-        kLDT,
-        lane,
-        false,
-        false);
+        sm.u.solve.sTmp[2], kLDT, &sm.u.solve.sA[32 * kLDA + 16], kLDA, sm.u.solve.sTmp[3], kLDT, lane, false, false);
   } else {
     warp_mm16_tc(
         &sm.u.solve.sA[0 * kLDA + 32],
@@ -641,7 +626,8 @@ inline void run_intra_n3(
   static bool smem_set = false;
   const size_t smem_bytes = (sizeof(SmemLayout) + 1023u) & ~1023u;
   if (!smem_set) {
-    cudaFuncSetAttribute(sm90_gdp_intra_n3_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes));
+    cudaFuncSetAttribute(
+        sm90_gdp_intra_n3_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes));
     smem_set = true;
   }
   dim3 grid(NT, H);
