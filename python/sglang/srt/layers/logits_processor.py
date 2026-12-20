@@ -746,11 +746,27 @@ class LogitsProcessor(nn.Module):
         self.rl_on_policy_target = get_exec().deterministic.rl_on_policy_target
         self.beam_trie_output_head: Optional[BeamTrieOutputHead] = None
 
+        from sglang.srt.configs.mistral_large_5 import is_mistral_large_5_config
+
+        self._is_mistral_large_5 = is_mistral_large_5_config(self.config)
+        logits_gatherer_enabled = (
+            self.do_tensor_parallel_all_gather and not self.use_attn_tp_group
+        )
+        if logits_gatherer_enabled and self._is_mistral_large_5:
+            from sglang.srt.layers.quantization.mxfp8_input import (
+                batch_invariant_or_deterministic,
+            )
+
+            opt_sparse_mqa = getattr(envs, "SGLANG_MISTRAL5_OPT_SPARSE_MQA", None)
+            if (
+                opt_sparse_mqa is not None and not opt_sparse_mqa.get()
+            ) or batch_invariant_or_deterministic():
+                logits_gatherer_enabled = False
         self._logits_gatherer = triton_symm_mem_ag.MultimemAllGatherer(
             max_tokens=triton_symm_mem_ag.recommended_max_tokens(
                 include_prefill=False, floor=128
             ),
-            enabled=self.do_tensor_parallel_all_gather and not self.use_attn_tp_group,
+            enabled=logits_gatherer_enabled,
             skip_entry_sync=True,
         )
 
