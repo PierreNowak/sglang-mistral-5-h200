@@ -105,8 +105,8 @@ __global__ void gdp_conv_split_t4_s6_kernel(
   // Step 2: Coalesced load of conv weights [d_warp..d_warp+127, 0..3]
   float wt[4][4];
   if constexpr (kWeightF32) {
-    const float4* wf4 = reinterpret_cast<const float4*>(
-        reinterpret_cast<const float*>(w_ptr) + static_cast<int64_t>(d_warp) * 4);
+    const float4* wf4 =
+        reinterpret_cast<const float4*>(reinterpret_cast<const float*>(w_ptr) + static_cast<int64_t>(d_warp) * 4);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const float4 fv = wf4[lane * 4 + i];
@@ -116,8 +116,8 @@ __global__ void gdp_conv_split_t4_s6_kernel(
       wt[i][3] = fv.w;
     }
   } else {
-    const uint4* w4 = reinterpret_cast<const uint4*>(
-        reinterpret_cast<const uint16_t*>(w_ptr) + static_cast<int64_t>(d_warp) * 4);
+    const uint4* w4 =
+        reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(w_ptr) + static_cast<int64_t>(d_warp) * 4);
     sm4[lane] = w4[lane];
     sm4[32 + lane] = w4[32 + lane];
     __syncwarp();

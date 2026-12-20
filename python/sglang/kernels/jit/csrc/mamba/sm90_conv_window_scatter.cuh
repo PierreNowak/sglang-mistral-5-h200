@@ -176,8 +176,8 @@ __global__ void conv_scatter_w3_transposed_kernel(
   __shared__ uint16_t smem[8][768];
   uint16_t* wsm = smem[warp];
 
-  if (d_warp + 256 <= D && ((reinterpret_cast<uintptr_t>(s_base) & 15) == 0) &&
-      (((s_w * 2) & 15) == 0) && ((reinterpret_cast<uintptr_t>(d_base) & 15) == 0)) {
+  if (d_warp + 256 <= D && ((reinterpret_cast<uintptr_t>(s_base) & 15) == 0) && (((s_w * 2) & 15) == 0) &&
+      ((reinterpret_cast<uintptr_t>(d_base) & 15) == 0)) {
     uint4 r0 = *reinterpret_cast<const uint4*>(s_base + 0 * s_w + lane * 8);
     uint4 r1 = *reinterpret_cast<const uint4*>(s_base + 1 * s_w + lane * 8);
     uint4 r2 = *reinterpret_cast<const uint4*>(s_base + 2 * s_w + lane * 8);
