@@ -2943,6 +2943,8 @@ class Envs:
     # PR 1: SM90 model infra (MXFP8 exact W8A16, tiny_gemm, breakable prefill CG,
     #       draft_extend CG, CUDA graph push-flush, Mamba prompt-end checkpoint).
     SGLANG_MISTRAL5_OPT_INFRA = EnvBool(True)
+    # PR 2a: SM90 persistent W4A16 MXFP4 fused MoE (decode + 2-CTA prefill + EP32K).
+    SGLANG_MISTRAL5_OPT_MOE = EnvBool(True)
 
     # ===================================================================
     # Symmetric memory
