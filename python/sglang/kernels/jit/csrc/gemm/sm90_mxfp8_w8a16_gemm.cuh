@@ -43,7 +43,8 @@ constexpr Config tuned_config(uint32_t n, uint32_t k_blocks, uint32_t k_tokens) 
   if (n == 3072 && k_blocks == 96) return {8, 2, 1, 2, true};
   if (n == 3072 && k_blocks == 48) return {8, 2, 1, 2, true};
   if (n == 3072 && k_blocks == 32) return {8, 2, 1, 2, true};
-  if ((n == 4096 || n == 4608) && k_blocks == 24) return k_tokens > 8 ? Config{8, 1, 1, 2, true} : Config{8, 1, 2, 2, true};
+  if ((n == 4096 || n == 4608) && k_blocks == 24)
+    return k_tokens > 8 ? Config{8, 1, 1, 2, true} : Config{8, 1, 2, 2, true};
   if (n == 512 && k_blocks == 24) return {8, 3, 1, 1, true};
   if (k_blocks >= 32) {
     const uint32_t split = (k_blocks / 16) > 4 ? 4 : (k_blocks / 16);
@@ -216,8 +217,7 @@ struct MmaComputer {
 #pragma unroll
           for (uint32_t tile = 0; tile < kTiles; ++tile) {
             const uint32_t b[2] = {
-                word(s.x[tile][step][j / 2], (2 * j) % 4),
-                word(s.x[tile][step][j / 2], (2 * j + 1) % 4)};
+                word(s.x[tile][step][j / 2], (2 * j) % 4), word(s.x[tile][step][j / 2], (2 * j + 1) % 4)};
             mma_bf16(total_[r][tile], a, b);
           }
         }
@@ -342,8 +342,8 @@ struct SM90Mxfp8W8A16GemmKernel {
   static_assert(K > 0 && K % 128 == 0);
   static_assert(N > 0 && N % 16 == 0);
 
-  static void run(
-      const tvm::ffi::TensorView input,
+  static void
+  run(const tvm::ffi::TensorView input,
       const tvm::ffi::TensorView weight,
       const tvm::ffi::TensorView scales_u8,
       const tvm::ffi::TensorView out) {
@@ -364,20 +364,11 @@ struct SM90Mxfp8W8A16GemmKernel {
       constexpr size_t kSmemBytes = (kConfig.split == 1 ? kConfig.warps : kConfig.warps + kConfig.split) * kTokens *
                                     kConfig.row_tiles * mxfp8_w8a16::kFeatures * sizeof(float);
       constexpr bool kPdl = kUsePDL && kConfig.pdl;
-      auto kernel = mxfp8_w8a16::kernel<
-          K,
-          N,
-          kTokens,
-          kConfig.warps,
-          kConfig.split,
-          kConfig.row_tiles,
-          kPdl,
-          kConfig.min_ctas>;
+      auto kernel =
+          mxfp8_w8a16::kernel<K, N, kTokens, kConfig.warps, kConfig.split, kConfig.row_tiles, kPdl, kConfig.min_ctas>;
       RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
       const dim3 grid(
-          N / (mxfp8_w8a16::kFeatures * kConfig.row_tiles) * kConfig.split,
-          (m_val + kTokens - 1) / kTokens,
-          1);
+          N / (mxfp8_w8a16::kFeatures * kConfig.row_tiles) * kConfig.split, (m_val + kTokens - 1) / kTokens, 1);
       LaunchKernel(grid, kConfig.warps * 32, device.unwrap(), kSmemBytes)
           .enable_pdl(kPdl)(
               kernel,
