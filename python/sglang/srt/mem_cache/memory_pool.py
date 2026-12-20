@@ -944,11 +944,75 @@ class MambaPool:
                     # CPU uses a different layout of conv_state for kernel optimization
                     conv_state = _init_amx_conv_state(conv_state)
 
-                temporal_state = torch.zeros(
-                    size=(num_mamba_layers, size + 1) + temporal_state_shape,
-                    dtype=ssm_dtype,
-                    device=device,
+                from sglang.srt.layers.quantization.mxfp8_input import (
+                    batch_invariant_or_deterministic,
                 )
+                from sglang.srt.runtime_context import get_platform
+
+                _use_shared_ssm_arena = (
+                    not _is_npu
+                    and not _is_cpu
+                    and bool(get_platform().is_sm90)
+                    and envs.SGLANG_MISTRAL5_OPT_GDP.get()
+                    and not batch_invariant_or_deterministic()
+                    and speculative_num_draft_tokens is not None
+                    and allocate_intermediate_ssm
+                    and not enable_linear_replayssm_spec
+                    and not enable_linear_lossless_verify
+                )
+                _ssm_arena_inter: Optional[torch.Tensor] = None
+                if _use_shared_ssm_arena:
+                    from sglang.srt.mem_cache.kv.layout.parts import (
+                        ADDRESS_GRANULE_BYTES,
+                    )
+
+                    _state_elems = math.prod(temporal_state_shape)
+                    _itemsize = torch.empty((), dtype=ssm_dtype).element_size()
+                    if (
+                        _state_elems > 0
+                        and (_state_elems * _itemsize) % ADDRESS_GRANULE_BYTES == 0
+                    ):
+                        _temp_shape = (
+                            num_mamba_layers,
+                            size + 1,
+                        ) + temporal_state_shape
+                        _inter_shape = (
+                            num_mamba_layers,
+                            spec_state_size + 1,
+                            speculative_num_draft_tokens,
+                        ) + temporal_state_shape
+                        _temp_numel = math.prod(_temp_shape)
+                        _inter_numel = math.prod(_inter_shape)
+                        _total_bytes = (_temp_numel + _inter_numel) * _itemsize
+                        # Keep total addressable granules well inside int32 indices.
+                        if _total_bytes // ADDRESS_GRANULE_BYTES < (1 << 30):
+                            _ssm_arena = torch.zeros(
+                                _temp_numel + _inter_numel,
+                                dtype=ssm_dtype,
+                                device=device,
+                            )
+                            temporal_state = _ssm_arena[:_temp_numel].view(_temp_shape)
+                            _ssm_arena_inter = _ssm_arena[_temp_numel:].view(
+                                _inter_shape
+                            )
+                        else:
+                            temporal_state = torch.zeros(
+                                size=_temp_shape,
+                                dtype=ssm_dtype,
+                                device=device,
+                            )
+                    else:
+                        temporal_state = torch.zeros(
+                            size=(num_mamba_layers, size + 1) + temporal_state_shape,
+                            dtype=ssm_dtype,
+                            device=device,
+                        )
+                else:
+                    temporal_state = torch.zeros(
+                        size=(num_mamba_layers, size + 1) + temporal_state_shape,
+                        dtype=ssm_dtype,
+                        device=device,
+                    )
 
             # GDN ReplaySSM ring buffers (slice 1a). Allocated only when the
             # flag is on; otherwise left as None so the legacy State is
@@ -1154,6 +1218,8 @@ class MambaPool:
                     intermediate_ssm_g_cache = torch.zeros(
                         size=tuple_shape, dtype=torch.float32, device=device
                     )
+                elif _ssm_arena_inter is not None:
+                    intermediate_ssm_state_cache = _ssm_arena_inter
                 else:
                     intermediate_ssm_state_cache = torch.zeros(
                         size=(

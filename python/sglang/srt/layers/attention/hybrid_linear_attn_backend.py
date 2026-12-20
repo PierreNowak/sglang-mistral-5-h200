@@ -2316,10 +2316,31 @@ class HybridLinearAttnBackend(AttentionBackend):
                 last_correct_step_indices,
             )
 
+        gdp_replayed = False
+        if u_tuple_cache is None and hasattr(
+            self.linear_attn_backend, "commit_verify_replay_fold"
+        ):
+            cache_indices_tensor = (
+                src_indices_raw
+                if src_indices_raw is not None
+                else self.linear_attn_backend.verify_intermediate_state_indices[
+                    :request_number
+                ]
+            )
+            gdp_replayed = self.linear_attn_backend.commit_verify_replay_fold(
+                ssm_states=mamba_caches.temporal,
+                state_indices=state_indices_tensor,
+                src_indices=cache_indices_tensor,
+                last_correct_step_indices=last_correct_step_indices,
+                mamba_track_indices=mamba_track_indices,
+                mamba_steps_to_track=mamba_steps_to_track,
+            )
+
         assert (
             mamba_caches.temporal.numel() == 0
             or mamba_caches.intermediate_ssm is not None
             or u_tuple_cache is not None
+            or gdp_replayed
         ), (
             "per-draft SSM snapshots are not allocated (ReplaySSM spec verify), "
             "but no ReplaySSM commit handled this pool"
@@ -2331,7 +2352,7 @@ class HybridLinearAttnBackend(AttentionBackend):
             mamba_track_indices,
             mamba_steps_to_track,
             src_indices_raw=src_indices_raw,
-            skip_ssm=u_tuple_cache is not None,
+            skip_ssm=(u_tuple_cache is not None) or gdp_replayed,
         )
 
         self._update_ple_state_after_mtp_verify(

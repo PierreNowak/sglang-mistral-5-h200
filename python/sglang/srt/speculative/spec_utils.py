@@ -252,6 +252,7 @@ def sample_draft_proposal(
     positions: Optional[torch.Tensor] = None,
     draft_step: int = 0,
     fused: bool = False,
+    out: Optional[torch.Tensor] = None,
 ):
     """Leviathan draft proposal: q = softmax(logits / T), X ~ q.
 
@@ -275,8 +276,10 @@ def sample_draft_proposal(
     """
     if fused:
         # One fused kernel; callers pass the `use_fused_draft_sample` decision.
-        return sampling_softmax_sample(next_token_logits, temperatures, top_ks=top_ks)
-    probs = sampling_softmax(next_token_logits, temperatures=temperatures)
+        return sampling_softmax_sample(
+            next_token_logits, temperatures, top_ks=top_ks, out=out
+        )
+    probs = sampling_softmax(next_token_logits, temperatures=temperatures, out=out)
     topk_p, topk_index = fast_sample(
         probs,
         num_samples=1,

@@ -2949,6 +2949,17 @@ class Envs:
     #        Push-AR WideResidual, Latent RS/Row-Parallel fc2/DP MoE/AR+Norm,
     #        Zero-Copy SP prefill, Dynamic NVLink EP Chunk Loan L=4, Static L2P).
     SGLANG_MISTRAL5_OPT_DIST = EnvBool(True)
+    # PR 3: SM90 GDP kernels & overlap (CUDA intra prefill, fused prep/conv/in_proj,
+    #       cu_seqlens_cpu, Verify Replay v2 / WY-TC / Auto-PDL / V-split / Arena,
+    #       SP A2A out_proj, chunk_h-first GDP-MoE prefill overlap).
+    SGLANG_MISTRAL5_OPT_GDP = EnvBool(True)
+    # PR 4: SM90 Sparse-MQA & Indexer (CUDA FP8 union verify + bitplane, WGMMA union
+    #       prefill, contiguous gather, fused indexer/store, dsv4 topk_v2, zig-zag
+    #       TP indexer sharding, FP32/dim-0 multimem AG).
+    SGLANG_MISTRAL5_OPT_SPARSE_MQA = EnvBool(True)
+    # PR 5: Speculative sampling (cross-arch vocab-parallel sharded verify & draft
+    #       proposal, draft-only Fp8ShadowLMHead, SM90 cluster softmax_jit + min_p).
+    SGLANG_MISTRAL5_OPT_SPEC_SAMPLING = EnvBool(True)
     # Opt-in full-table replicated VocabParallelEmbedding (eliminates post-embed TP
     # AllReduce on models without tied embeddings; active when OPT_DIST=1 and True).
     SGLANG_OPT_REPLICATED_EMBEDDING = EnvBool(False)

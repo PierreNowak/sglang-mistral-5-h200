@@ -440,6 +440,289 @@ class TestMistralLarge5DeterminismContract(CustomTestCase):
                     )
                     self.assertIsNone(_load_static_eplb_permutation(1, 4))
 
+    def test_opt_gdp_determinism_contract(self):
+        from sglang.kernels.ops.attention import gdp_verify_replay
+        from sglang.srt.layers.attention.linear import gdp_backend
+
+        gdp_gates = (
+            gdp_backend._arena_zero_seed_enabled,
+            gdp_backend._fused_conv_split_enabled,
+            gdp_backend._verify_vsplit_enabled,
+            gdp_backend._verify_replay_fold_enabled,
+            gdp_backend._cpu_cu_seqlens_enabled,
+            gdp_backend._fused_prefill_prep_enabled,
+        )
+        cuda_kwargs = dict(
+            device=torch.device("cuda", 0),
+            dtype=torch.bfloat16,
+            ssm_dtype=torch.float32,
+            head_k_dim=128,
+            head_v_dim=128,
+            max_steps=4,
+        )
+
+        with (
+            patch.object(
+                gdp_backend,
+                "get_platform",
+                return_value=SimpleNamespace(is_sm90=True),
+            ),
+            patch.object(gdp_verify_replay, "_get_device_major", return_value=9),
+        ):
+            with (
+                _deterministic_exec_context(),
+                envs.SGLANG_MISTRAL5_OPT_GDP.override(True),
+            ):
+                for fn in gdp_gates:
+                    self.assertTrue(fn(), fn.__name__)
+                self.assertTrue(gdp_verify_replay._use_sm90_gdp_cuda(**cuda_kwargs))
+
+            with (
+                _deterministic_exec_context(),
+                envs.SGLANG_MISTRAL5_OPT_GDP.override(False),
+            ):
+                for fn in gdp_gates:
+                    self.assertFalse(fn(), fn.__name__)
+                self.assertFalse(gdp_verify_replay._use_sm90_gdp_cuda(**cuda_kwargs))
+
+            for label, det_flag, rl_target in _DETERMINISTIC_CASES:
+                with (
+                    self.subTest(mode=label),
+                    _deterministic_exec_context(
+                        enable_deterministic_inference=det_flag,
+                        rl_on_policy_target=rl_target,
+                    ),
+                    envs.SGLANG_MISTRAL5_OPT_GDP.override(True),
+                ):
+                    for fn in gdp_gates:
+                        self.assertFalse(fn(), f"{fn.__name__} ({label})")
+                    self.assertFalse(
+                        gdp_verify_replay._use_sm90_gdp_cuda(**cuda_kwargs)
+                    )
+
+    def test_opt_sparse_mqa_determinism_contract(self):
+        from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
+            MultimemAllGatherer,
+        )
+        from sglang.srt.layers.attention import sparse_mqa_backend
+        from sglang.srt.mem_cache import sparse_mqa_kv_pool
+
+        backend_stub = object.__new__(sparse_mqa_backend.SparseMqaAttnBackend)
+        fake_tp_group = SimpleNamespace(cpu_group=object())
+
+        with (
+            patch.object(
+                sparse_mqa_backend,
+                "get_platform",
+                return_value=SimpleNamespace(is_sm90=True),
+            ),
+            patch.object(
+                sparse_mqa_kv_pool,
+                "get_platform",
+                return_value=SimpleNamespace(is_sm90=True),
+            ),
+        ):
+            with (
+                _deterministic_exec_context(),
+                envs.SGLANG_MISTRAL5_OPT_SPARSE_MQA.override(True),
+            ):
+                self.assertTrue(sparse_mqa_backend._fast_topk_enabled())
+                self.assertTrue(sparse_mqa_backend._prefill_contiguous_enabled())
+                self.assertTrue(sparse_mqa_kv_pool._fused_index_store_enabled())
+                self.assertTrue(MultimemAllGatherer._dtype_supported(torch.float32))
+
+            with (
+                _deterministic_exec_context(),
+                envs.SGLANG_MISTRAL5_OPT_SPARSE_MQA.override(False),
+            ):
+                self.assertFalse(sparse_mqa_backend._fast_topk_enabled())
+                self.assertFalse(sparse_mqa_backend._prefill_contiguous_enabled())
+                self.assertFalse(sparse_mqa_kv_pool._fused_index_store_enabled())
+                self.assertIsNone(backend_stub._init_topk_multimem_ag(fake_tp_group))
+                # MultimemAllGatherer stays generic for non-Mistral-5 FP32 callers.
+                self.assertTrue(MultimemAllGatherer._dtype_supported(torch.float32))
+
+            for label, det_flag, rl_target in _DETERMINISTIC_CASES:
+                with (
+                    self.subTest(mode=label),
+                    _deterministic_exec_context(
+                        enable_deterministic_inference=det_flag,
+                        rl_on_policy_target=rl_target,
+                    ),
+                    envs.SGLANG_MISTRAL5_OPT_SPARSE_MQA.override(True),
+                ):
+                    self.assertFalse(sparse_mqa_backend._fast_topk_enabled())
+                    self.assertFalse(sparse_mqa_backend._prefill_contiguous_enabled())
+                    self.assertFalse(sparse_mqa_kv_pool._fused_index_store_enabled())
+                    self.assertIsNone(
+                        backend_stub._init_topk_multimem_ag(fake_tp_group)
+                    )
+                    self.assertFalse(
+                        MultimemAllGatherer._dtype_supported(torch.float32)
+                    )
+
+    def test_opt_spec_sampling_determinism_and_nemotron4_guard(self):
+        from sglang.kernels.ops import sampling
+        from sglang.srt.layers.logits_processor import LogitsProcessor
+        from sglang.srt.models.nemotron_shortcut_mtp import (
+            NemotronShortcutForCausalLMMTP,
+            maybe_build_fp8_shadow_lm_head,
+        )
+        from sglang.srt.speculative import eagle_utils, spec_utils
+
+        def _make_lp(*, is_m5: bool) -> LogitsProcessor:
+            lp = object.__new__(LogitsProcessor)
+            torch.nn.Module.__init__(lp)
+            lp._is_mistral_large_5 = is_m5
+            lp._sharded_verify_eligible = True
+            lp.final_logit_softcapping = None
+            lp.sharded_verify = False
+            lp.sharded_draft = False
+            lp._sharded_verify_temperature_keys = False
+            lp._sharded_verify_rejection_sampling = False
+            return lp
+
+        lp_m5 = _make_lp(is_m5=True)
+        lp_nem4 = _make_lp(is_m5=False)
+
+        with (
+            patch.object(
+                sampling, "_jit_softmax_hw_supported", return_value=(True, True)
+            ),
+            patch(
+                "sglang.srt.layers.logits_processor._runtime_optimized_vocab_shards_enabled",
+                return_value=False,
+            ),
+        ):
+            with (
+                _deterministic_exec_context(),
+                envs.SGLANG_MISTRAL5_OPT_SPEC_SAMPLING.override(True),
+            ):
+                self.assertTrue(sampling._use_jit_softmax())
+                lp_m5.enable_sharded_verify(rejection_sampling=True)
+                self.assertTrue(lp_m5.sharded_verify)
+                self.assertTrue(lp_m5._sharded_verify_rejection_sampling)
+                self.assertTrue(lp_m5.enable_sharded_draft(enabled=True))
+                # Nemotron4 must never opt into Mistral 5 sharded verify or draft.
+                lp_nem4.enable_sharded_verify(rejection_sampling=True)
+                self.assertFalse(lp_nem4.sharded_verify)
+                self.assertFalse(lp_nem4._sharded_verify_rejection_sampling)
+                self.assertFalse(lp_nem4.enable_sharded_draft(enabled=True))
+
+            with (
+                _deterministic_exec_context(),
+                envs.SGLANG_MISTRAL5_OPT_SPEC_SAMPLING.override(False),
+            ):
+                self.assertFalse(sampling._use_jit_softmax())
+                lp_m5.enable_sharded_verify(rejection_sampling=True)
+                self.assertFalse(lp_m5.sharded_verify)
+                self.assertFalse(lp_m5._sharded_verify_rejection_sampling)
+                self.assertFalse(lp_m5.enable_sharded_draft(enabled=True))
+                self.assertIsNone(
+                    maybe_build_fp8_shadow_lm_head(torch.nn.Linear(16, 16))
+                )
+
+            for label, det_flag, rl_target in _DETERMINISTIC_CASES:
+                with (
+                    self.subTest(mode=label),
+                    _deterministic_exec_context(
+                        enable_deterministic_inference=det_flag,
+                        rl_on_policy_target=rl_target,
+                    ),
+                    envs.SGLANG_MISTRAL5_OPT_SPEC_SAMPLING.override(True),
+                ):
+                    self.assertFalse(sampling._use_jit_softmax())
+                    lp_m5.enable_sharded_verify(rejection_sampling=True)
+                    self.assertFalse(lp_m5.sharded_verify)
+                    self.assertFalse(lp_m5._sharded_verify_rejection_sampling)
+                    self.assertFalse(lp_m5.enable_sharded_draft(enabled=True))
+                    self.assertIsNone(
+                        maybe_build_fp8_shadow_lm_head(torch.nn.Linear(16, 16))
+                    )
+
+        # Even when upstream master switch is ON, OPT_SPEC_SAMPLING=0 disables Mistral 5
+        # sharded verify while preserving upstream behavior for non-Mistral-5 models.
+        with (
+            patch(
+                "sglang.srt.layers.logits_processor._runtime_optimized_vocab_shards_enabled",
+                return_value=True,
+            ),
+            _deterministic_exec_context(),
+            envs.SGLANG_MISTRAL5_OPT_SPEC_SAMPLING.override(False),
+        ):
+            lp_m5.enable_sharded_verify(rejection_sampling=True)
+            self.assertFalse(lp_m5.sharded_verify)
+            lp_nem4.enable_sharded_verify(temperature_keys=True)
+            self.assertTrue(lp_nem4.sharded_verify)
+            self.assertTrue(lp_nem4._sharded_verify_temperature_keys)
+            self.assertFalse(lp_nem4._sharded_verify_rejection_sampling)
+
+        # EAGLE sharded rejection sampling gate rejects Nemotron4 and None (fail-closed)
+        # and accepts Mistral 5.
+        fake_spec = SimpleNamespace(
+            speculative_use_rejection_sampling=True,
+            speculative_use_block_verification=False,
+            speculative_accept_threshold_single=1.0,
+            speculative_accept_threshold_acc=1.0,
+        )
+        fake_verify = SimpleNamespace(tree_topk=1, draft_probs=torch.empty(1))
+        with (
+            patch.object(eagle_utils, "_is_cuda", True),
+            patch.object(eagle_utils, "_is_hip", False),
+            patch.object(eagle_utils, "get_spec", return_value=fake_spec),
+            patch.object(spec_utils, "SIMULATE_ACC_LEN", -1),
+            patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=SimpleNamespace(tp_group=object()),
+            ),
+            patch(
+                "sglang.srt.speculative.vocab_parallel_spec_sampling."
+                "has_spec_tiny_gather_workspace",
+                return_value=True,
+            ),
+            _deterministic_exec_context(),
+            envs.SGLANG_MISTRAL5_OPT_SPEC_SAMPLING.override(True),
+        ):
+            self.assertTrue(
+                eagle_utils._sharded_rejection_sampling_applies(
+                    verify_input=fake_verify,
+                    watermark=False,
+                    simulated_acc_len=None,
+                    hf_config=self._m5_config(),
+                )
+            )
+            self.assertFalse(
+                eagle_utils._sharded_rejection_sampling_applies(
+                    verify_input=fake_verify,
+                    watermark=False,
+                    simulated_acc_len=None,
+                    hf_config=self._nem4_config(),
+                )
+            )
+            self.assertFalse(
+                eagle_utils._sharded_rejection_sampling_applies(
+                    verify_input=fake_verify,
+                    watermark=False,
+                    simulated_acc_len=None,
+                    hf_config=None,
+                )
+            )
+
+        # Nemotron4 MTP must never build an Fp8ShadowLMHead.
+        nem4_mtp = object.__new__(NemotronShortcutForCausalLMMTP)
+        torch.nn.Module.__init__(nem4_mtp)
+        nem4_mtp._is_mistral_large_5 = False
+        nem4_mtp.lm_head = None
+        nem4_mtp.draft_lm_head = None
+        with patch(
+            "sglang.srt.models.nemotron_shortcut_mtp.maybe_build_fp8_shadow_lm_head",
+            side_effect=AssertionError("Nemotron4 MTP must not build Fp8ShadowLMHead"),
+        ):
+            target_head = torch.nn.Linear(16, 16, bias=False)
+            nem4_mtp.set_lm_head_from_target(target_head)
+            self.assertIs(nem4_mtp.lm_head, target_head)
+            self.assertIsNone(nem4_mtp.draft_lm_head)
+
 
 if __name__ == "__main__":
     unittest.main()

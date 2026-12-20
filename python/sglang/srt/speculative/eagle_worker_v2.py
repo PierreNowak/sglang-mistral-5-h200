@@ -227,6 +227,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             assert self.topk == 1, "Chain speculative sampling supports only topk=1"
         # Decided in alloc_memory_pool, once init_lm_head has fixed the draft logits width.
         self.use_fused_draft_sample = False
+        self._sharded_draft_enabled = False
+        self._sharded_draft_v_pad = 0
+        self._sharded_draft_vocab_start = 0
+        self._sharded_draft_v_valid = 0
         self.speculative_num_steps = get_spec().speculative_num_steps
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.speculative_algorithm = SpeculativeAlgorithm.from_string(
@@ -308,6 +312,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if not self.target_embed_and_head_shared:
             self._share_target_embed_and_head()
         self._init_draft_probs_vocab_scatter()
+        self._static_draft_probs_buf: Optional[torch.Tensor] = None
         # The draft samples over its own logits: a hot-token map narrows them below the
         # target vocabulary, to widths the fused kernel may not take.
         self.use_fused_draft_sample = (
@@ -350,9 +355,179 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             )
         )
 
+    _sharded_draft_enabled: bool = False
+    _sharded_draft_v_pad: int = 0
+    _sharded_draft_vocab_start: int = 0
+    _sharded_draft_v_valid: int = 0
+    _sharded_draft_initialized: bool = False
+
+    def _init_sharded_draft(self) -> None:
+        """Enable vocab-parallel sharded draft proposal once when eligible.
+
+        Must run once after ``bind_eagle_runtime_hooks`` (which creates the
+        tiny-gather workspace) and before draft CUDA graph capture or any
+        draft-probs buffer allocation. Restricted to ``EagleDraftWorker``
+        (not subclasses such as ``StandaloneDraftWorker``).
+        """
+        if self._sharded_draft_initialized:
+            return
+        self._sharded_draft_initialized = True
+        self._sharded_draft_enabled = False
+        self._sharded_draft_v_pad = 0
+        self._sharded_draft_vocab_start = 0
+        self._sharded_draft_v_valid = 0
+
+        draft_lp = None
+        if type(self) is not EagleDraftWorker:
+            return
+        from sglang.srt.layers.logits_processor import LogitsProcessor
+
+        draft_model = getattr(self.draft_runner, "model", None)
+        if draft_model is not None:
+            draft_lps = [
+                m for m in draft_model.modules() if isinstance(m, LogitsProcessor)
+            ]
+            if len(draft_lps) == 1:
+                draft_lp = draft_lps[0]
+
+        def _disable() -> None:
+            if draft_lp is not None:
+                draft_lp.enable_sharded_draft(enabled=False)
+
+        from sglang.srt.configs.mistral_large_5 import is_mistral_large_5_config
+
+        target_hf_cfg = getattr(
+            getattr(self.target_worker, "model_config", None), "hf_config", None
+        )
+        spec = get_spec()
+        if not (
+            is_mistral_large_5_config(target_hf_cfg)
+            and envs.SGLANG_MISTRAL5_OPT_SPEC_SAMPLING.get()
+            and not batch_invariant_or_deterministic()
+            and spec.speculative_use_rejection_sampling
+            and not spec.speculative_use_block_verification
+            and spec.speculative_accept_threshold_single == 1.0
+            and spec.speculative_accept_threshold_acc == 1.0
+            and self.topk == 1
+            and self.hot_token_id is None
+            and not self.draft_probs_need_vocab_scatter
+            and get_disagg().disaggregation_mode == "null"
+            and get_parallel().tp_size > 1
+            and get_parallel().attn_dp_size == 1
+        ):
+            _disable()
+            return
+        from sglang.srt.speculative.vocab_parallel_spec_sampling import (
+            PACKED_DRAFT_STATS_COLS,
+            has_spec_tiny_gather_workspace,
+        )
+
+        tp_group = get_parallel().tp_group
+        if not has_spec_tiny_gather_workspace(tp_group):
+            _disable()
+            return
+        target_model = getattr(self.target_worker.model_runner, "model", None)
+        if draft_lp is None or target_model is None:
+            _disable()
+            return
+        if not (
+            draft_lp._sharded_verify_eligible
+            and draft_lp.final_logit_softcapping is None
+            and draft_lp.logit_scale in (None, 1.0)
+        ):
+            _disable()
+            return
+        draft_head = getattr(draft_model, "draft_lm_head", None) or getattr(
+            draft_model, "lm_head", None
+        )
+        target_head = getattr(target_model, "lm_head", None)
+        d_idx = getattr(draft_head, "shard_indices", None)
+        t_idx = getattr(target_head, "shard_indices", None)
+        if d_idx is None or t_idx is None:
+            _disable()
+            return
+        if (
+            d_idx.num_added_elements_padded != 0
+            or t_idx.num_added_elements_padded != 0
+            or d_idx.org_vocab_start_index != t_idx.org_vocab_start_index
+            or d_idx.num_org_elements != t_idx.num_org_elements
+            or d_idx.num_org_elements_padded != t_idx.num_org_elements_padded
+        ):
+            _disable()
+            return
+        if not draft_lp.enable_sharded_draft(enabled=True):
+            _disable()
+            return
+        self._sharded_draft_enabled = True
+        self._sharded_draft_v_pad = int(d_idx.num_org_elements_padded)
+        self._sharded_draft_vocab_start = int(d_idx.org_vocab_start_index)
+        self._sharded_draft_v_valid = int(d_idx.num_org_elements)
+        log_info_on_rank0(
+            logger,
+            f"Vocab-parallel sharded draft proposal enabled "
+            f"(v_pad={self._sharded_draft_v_pad}, "
+            f"packed_width={self._sharded_draft_v_pad + PACKED_DRAFT_STATS_COLS}).",
+        )
+
+    def _sample_draft_sharded(
+        self,
+        logits_output,
+        *,
+        temperatures: torch.Tensor,
+        top_ks: Optional[torch.Tensor],
+        sampling_seeds: Optional[torch.Tensor],
+        positions: torch.Tensor,
+        draft_step: int,
+        out: Optional[torch.Tensor] = None,
+        write_packed: bool = True,
+    ) -> tuple[Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
+        """Sample draft tokens and packed local q from either vocab-shard or full logits.
+
+        When ``logits_output`` carries full-vocab logits (e.g. a fallback path),
+        slices this rank's local vocab shard and invokes the same sharded sampler
+        so the sampled token X and packed distribution q always come from one
+        identical formula.
+        """
+        from sglang.srt.layers.logits_processor import VocabSlice
+        from sglang.srt.speculative.vocab_parallel_spec_sampling import (
+            sharded_sample_draft_proposal,
+        )
+
+        logits_layout = logits_output.next_token_logits_layout
+        if logits_layout is not None and logits_layout.kind == "vocab":
+            shard_logits = logits_output.next_token_logits
+            vocab_shard = logits_layout.vocab
+        else:
+            start = self._sharded_draft_vocab_start
+            valid = self._sharded_draft_v_valid
+            shard_logits = logits_output.next_token_logits[:, start : start + valid]
+            vocab_shard = VocabSlice(
+                start=start, valid=valid, vocab_size=self.target_vocab_size
+            )
+        return sharded_sample_draft_proposal(
+            shard_logits=shard_logits,
+            vocab_shard=vocab_shard,
+            v_pad=self._sharded_draft_v_pad,
+            temperatures=temperatures,
+            top_ks=top_ks,
+            sampling_seeds=sampling_seeds,
+            positions=positions,
+            draft_step=draft_step,
+            tp_group=get_parallel().tp_group,
+            num_draft_tokens=self.speculative_num_draft_tokens,
+            out=out,
+            write_packed=write_packed,
+        )
+
     @property
     def draft_probs_vocab_size(self) -> int:
         """Vocabulary width of draft probabilities before verification."""
+        if self._sharded_draft_enabled:
+            from sglang.srt.speculative.vocab_parallel_spec_sampling import (
+                PACKED_DRAFT_STATS_COLS,
+            )
+
+            return self._sharded_draft_v_pad + PACKED_DRAFT_STATS_COLS
         if self.hot_token_id is not None:
             return self.hot_token_id.shape[0]
         return self.draft_runner.model_config.vocab_size
@@ -637,6 +812,20 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 f"num_tokens_per_req={self.topk}, bs={capture_bs}, "
                 f"avail mem={before_mem:.2f} GB",
             )
+            if (
+                get_spec().speculative_use_rejection_sampling
+                and not self.draft_probs_need_vocab_scatter
+                and capture_bs
+            ):
+                self._static_draft_probs_buf = torch.empty(
+                    (
+                        max(capture_bs),
+                        self.speculative_num_steps,
+                        self.draft_probs_vocab_size,
+                    ),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
             self.cuda_graph_runner = draft_runner_cls(self)
             after_mem = get_available_gpu_memory(self.device, self.gpu_id)
             capture_time = time.perf_counter() - tic
@@ -851,12 +1040,34 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     self.cuda_graph_runner.execute(forward_batch)
                 )
                 if draft_probs is not None:
-                    # draft_probs is the one graph output read after the target
-                    # forward rather than by it, and it points into the graph's
-                    # private memory pool. The pool recycles that block in the
-                    # meantime -- in practice the DSA top-k mask lands there and
-                    # eagle_sample sees -inf. Copy out at the boundary.
-                    draft_probs = draft_probs.clone()
+                    # When draft_forward already wrote directly into
+                    # self._static_draft_probs_buf[:bs], zero copy is needed.
+                    buf = self._static_draft_probs_buf
+                    if buf is None or draft_probs.data_ptr() != buf.data_ptr():
+                        bs_dp = draft_probs.shape[0]
+                        if (
+                            buf is None
+                            or buf.shape[0] < bs_dp
+                            or buf.shape[1:] != draft_probs.shape[1:]
+                            or buf.dtype != draft_probs.dtype
+                            or buf.device != draft_probs.device
+                        ):
+                            max_bs_dp = max(
+                                bs_dp,
+                                int(
+                                    getattr(self.cuda_graph_runner, "max_bs", bs_dp)
+                                    or bs_dp
+                                ),
+                            )
+                            buf = torch.empty(
+                                (max_bs_dp, *draft_probs.shape[1:]),
+                                dtype=draft_probs.dtype,
+                                device=draft_probs.device,
+                            )
+                            self._static_draft_probs_buf = buf
+                        staged_dp = buf[:bs_dp]
+                        staged_dp.copy_(draft_probs)
+                        draft_probs = staged_dp
             else:
                 if (
                     not forward_batch.forward_mode.is_idle()
@@ -931,8 +1142,24 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # draft distribution, so skip building it.
         needs_draft_probs = get_spec().speculative_use_rejection_sampling and not greedy
         draft_probs_list: Optional[List[torch.Tensor]] = None
+        direct_draft_probs: Optional[torch.Tensor] = None
         if needs_draft_probs:
-            draft_probs_list = [spec_info.draft_probs]
+            buf = self._static_draft_probs_buf
+            bs_cur = forward_batch.batch_size
+            if (
+                not self.draft_probs_need_vocab_scatter
+                and buf is not None
+                and spec_info.draft_probs is not None
+                and bs_cur <= buf.shape[0]
+                and self.speculative_num_steps == buf.shape[1]
+                and spec_info.draft_probs.shape[-1] == buf.shape[2]
+                and spec_info.draft_probs.dtype == buf.dtype
+                and spec_info.draft_probs.device == buf.device
+            ):
+                direct_draft_probs = buf[:bs_cur]
+                direct_draft_probs[:, 0].copy_(spec_info.draft_probs)
+            else:
+                draft_probs_list = [spec_info.draft_probs]
 
         topk1_chain_fits = (
             self.topk == 1
@@ -1024,7 +1251,41 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 maybe_detect_inf(
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
-                if needs_draft_probs:
+                logits_layout = logits_output.next_token_logits_layout
+                is_vocab_shard = (
+                    logits_layout is not None and logits_layout.kind == "vocab"
+                )
+                if is_vocab_shard or (
+                    self._sharded_draft_enabled and needs_draft_probs
+                ):
+                    dp_out = (
+                        direct_draft_probs[:, i + 1]
+                        if (needs_draft_probs and direct_draft_probs is not None)
+                        else None
+                    )
+                    probs, topk_p, topk_index = self._sample_draft_sharded(
+                        logits_output,
+                        temperatures=forward_batch.sampling_info.temperatures,
+                        top_ks=forward_batch.sampling_info.top_ks,
+                        sampling_seeds=forward_batch.sampling_info.sampling_seeds,
+                        positions=forward_batch.seq_lens,
+                        draft_step=i + 1,
+                        out=dp_out,
+                        write_packed=needs_draft_probs,
+                    )
+                    if needs_draft_probs and draft_probs_list is not None:
+                        draft_probs_list.append(probs)
+                    if draft_tokens_topk1 is not None:
+                        draft_tokens_topk1[:, i + 1 : i + 2].copy_(topk_index)
+                    forward_batch.positions.add_(1)
+                    if mrope is not None:
+                        forward_batch.mrope_positions.add_(1)
+                elif needs_draft_probs:
+                    dp_out = (
+                        direct_draft_probs[:, i + 1]
+                        if direct_draft_probs is not None
+                        else None
+                    )
                     probs, topk_p, topk_index = sample_draft_proposal(
                         logits_output.next_token_logits,
                         forward_batch.sampling_info.temperatures,
@@ -1033,8 +1294,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         positions=forward_batch.positions + 1,
                         draft_step=i + 1,
                         fused=self.use_fused_draft_sample,
+                        out=dp_out,
                     )
-                    draft_probs_list.append(probs)
+                    if draft_probs_list is not None:
+                        draft_probs_list.append(probs)
                     forward_batch.positions.add_(1)
                 elif self.topk == 1:
                     if fold is not None:
@@ -1068,11 +1331,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.positions.add_(1)
                 if self.draft_runner.model_config.model_is_mrope and mrope is None:
                     forward_batch.mrope_positions.add_(1)
+                _oob_vocab = (
+                    self.target_vocab_size
+                    if is_vocab_shard
+                    else logits_output.next_token_logits.shape[-1]
+                )
                 maybe_detect_oob(
                     topk_index,
                     0,
-                    logits_output.next_token_logits.shape[-1],
-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                    _oob_vocab,
+                    f"draft_forward step {i}: topk_index OOB vs vocab_size={_oob_vocab}",
                 )
                 if self.hot_token_id is not None:
                     topk_index = self.hot_token_id[topk_index]
@@ -1093,7 +1361,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 score_list, token_list, parents_list, self.speculative_num_draft_tokens
             )
 
-        draft_probs = self._build_verify_draft_probs(draft_probs_list, draft_tokens)
+        if direct_draft_probs is not None:
+            draft_probs = direct_draft_probs
+        else:
+            draft_probs = self._build_verify_draft_probs(draft_probs_list, draft_tokens)
         return parent_list, top_scores_index, draft_tokens, draft_probs
 
     def _build_verify_draft_probs(
@@ -1381,7 +1652,28 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Assemble the next-iter draft spec_info from the extend output.
         use_rejection_sampling = get_spec().speculative_use_rejection_sampling
-        if use_rejection_sampling:
+        logits_layout = logits_output.next_token_logits_layout
+        is_vocab_shard = logits_layout is not None and logits_layout.kind == "vocab"
+        dp_layout = None
+        dp_v_pad = 0
+        if is_vocab_shard or (self._sharded_draft_enabled and use_rejection_sampling):
+            from sglang.srt.speculative.vocab_parallel_spec_sampling import (
+                PACKED_DRAFT_LAYOUT_NAME,
+            )
+
+            probs, topk_p, topk_index = self._sample_draft_sharded(
+                logits_output,
+                temperatures=batch.sampling_info.temperatures,
+                top_ks=batch.sampling_info.top_ks,
+                sampling_seeds=batch.sampling_info.sampling_seeds,
+                positions=batch.seq_lens,
+                draft_step=0,
+                write_packed=use_rejection_sampling,
+            )
+            if use_rejection_sampling:
+                dp_layout = PACKED_DRAFT_LAYOUT_NAME
+                dp_v_pad = self._sharded_draft_v_pad
+        elif use_rejection_sampling:
             probs, topk_p, topk_index = sample_draft_proposal(
                 logits_output.next_token_logits,
                 batch.sampling_info.temperatures,
@@ -1400,6 +1692,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             topk_p=topk_p,
             topk_index=topk_index,
             draft_probs=probs if use_rejection_sampling else None,
+            draft_probs_layout=dp_layout,
+            draft_probs_v_pad=dp_v_pad,
             hidden_states=logits_output.hidden_states,
             bonus_tokens=next_token_ids,
             num_tokens_per_req=1,
@@ -1571,7 +1865,20 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # The always-present strategy returns captured top-1 or invokes this
         # unchanged selected-row stock sampler.
         def stock_extend_tokens():
-            if get_spec().speculative_use_rejection_sampling:
+            d_layout = draft_logits_output.next_token_logits_layout
+            is_vocab_shard = d_layout is not None and d_layout.kind == "vocab"
+            use_rej = get_spec().speculative_use_rejection_sampling
+            if is_vocab_shard or (self._sharded_draft_enabled and use_rej):
+                return self._sample_draft_sharded(
+                    draft_logits_output,
+                    temperatures=batch.sampling_info.temperatures,
+                    top_ks=batch.sampling_info.top_ks,
+                    sampling_seeds=batch.sampling_info.sampling_seeds,
+                    positions=batch_result.new_seq_lens,
+                    draft_step=0,
+                    write_packed=use_rej,
+                )
+            if use_rej:
                 return sample_draft_proposal(
                     draft_logits_output.next_token_logits,
                     batch.sampling_info.temperatures,
@@ -1625,6 +1932,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         if get_spec().speculative_use_rejection_sampling:
             next_draft_input.draft_probs = ret_draft_probs
+            if self._sharded_draft_enabled:
+                from sglang.srt.speculative.vocab_parallel_spec_sampling import (
+                    PACKED_DRAFT_LAYOUT_NAME,
+                )
+
+                next_draft_input.draft_probs_layout = PACKED_DRAFT_LAYOUT_NAME
+                next_draft_input.draft_probs_v_pad = self._sharded_draft_v_pad
         if self.seed_dsa_topk_from_draft_extend:
             next_draft_input.dsa_topk_indices = dsa_seed_topk_indices
         next_draft_input.cuda_graph_compatible = not (
@@ -1732,6 +2046,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
         self._speculative_runtime_hooks = bind_eagle_runtime_hooks(
             self.target_worker, supports_sharded_verify=self.topk == 1
         )
+        if self._draft_worker is not None:
+            self._draft_worker._init_sharded_draft()
         # not in __init__, which the standalone and frozen-KV workers do not run
         if (
             self._draft_worker is not None
