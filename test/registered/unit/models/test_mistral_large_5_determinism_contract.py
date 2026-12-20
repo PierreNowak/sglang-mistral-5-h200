@@ -327,20 +327,19 @@ class TestMistralLarge5DeterminismContract(CustomTestCase):
         )
         from sglang.srt.speculative import eagle_utils, spec_utils
 
-        def _make_lp(*, is_m5: bool) -> LogitsProcessor:
-            lp = object.__new__(LogitsProcessor)
-            torch.nn.Module.__init__(lp)
-            lp._is_mistral_large_5 = is_m5
-            lp._sharded_verify_eligible = True
-            lp.final_logit_softcapping = None
-            lp.sharded_verify = False
-            lp.sharded_draft = False
-            lp._sharded_verify_temperature_keys = False
-            lp._sharded_verify_rejection_sampling = False
-            return lp
+        class _StubLogitsProcessor(LogitsProcessor):
+            def __init__(self, *, is_m5: bool):
+                torch.nn.Module.__init__(self)
+                self._is_mistral_large_5 = is_m5
+                self._sharded_verify_eligible = True
+                self.final_logit_softcapping = None
+                self.sharded_verify = False
+                self.sharded_draft = False
+                self._sharded_verify_temperature_keys = False
+                self._sharded_verify_rejection_sampling = False
 
-        lp_m5 = _make_lp(is_m5=True)
-        lp_nem4 = _make_lp(is_m5=False)
+        lp_m5 = _StubLogitsProcessor(is_m5=True)
+        lp_nem4 = _StubLogitsProcessor(is_m5=False)
 
         with (
             patch.object(
@@ -466,11 +465,14 @@ class TestMistralLarge5DeterminismContract(CustomTestCase):
             )
 
         # Nemotron4 MTP must never build an Fp8ShadowLMHead.
-        nem4_mtp = object.__new__(NemotronShortcutForCausalLMMTP)
-        torch.nn.Module.__init__(nem4_mtp)
-        nem4_mtp._is_mistral_large_5 = False
-        nem4_mtp.lm_head = None
-        nem4_mtp.draft_lm_head = None
+        class _StubNemotronShortcutMTP(NemotronShortcutForCausalLMMTP):
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+                self._is_mistral_large_5 = False
+                self.lm_head = None
+                self.draft_lm_head = None
+
+        nem4_mtp = _StubNemotronShortcutMTP()
         with patch(
             "sglang.srt.models.nemotron_shortcut_mtp.maybe_build_fp8_shadow_lm_head",
             side_effect=AssertionError("Nemotron4 MTP must not build Fp8ShadowLMHead"),
