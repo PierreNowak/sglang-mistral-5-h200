@@ -264,10 +264,13 @@ class TestCollectivesAndSpecVerify(CustomTestCase):
             self.assertFalse(use_replicated_embedding(m5_cfg))
 
         # Verify MistralLarge5MTP.set_embed_and_head rejects mismatched target/draft shapes.
-        dummy_mtp = object.__new__(MistralLarge5MTP)
-        dummy_mtp.embed_tokens = types.SimpleNamespace(
-            weight=torch.empty((256, 64), dtype=torch.bfloat16)
-        )
+        class _StubMistralLarge5MTP(MistralLarge5MTP):
+            def __init__(self):
+                self.embed_tokens = types.SimpleNamespace(
+                    weight=torch.empty((256, 64), dtype=torch.bfloat16)
+                )
+
+        dummy_mtp = _StubMistralLarge5MTP()
         with self.assertRaises(ValueError):
             dummy_mtp.set_embed_and_head(
                 torch.empty((1024, 64), dtype=torch.bfloat16), None
