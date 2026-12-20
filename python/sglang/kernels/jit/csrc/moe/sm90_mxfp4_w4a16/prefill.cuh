@@ -96,9 +96,8 @@ struct Shape {
   static constexpr int kRG2Items2 = kAllowRG2_2 ? kNrb2 : (kMixRG2_2 > 0 ? kMixRG2_2 + 2 : kItems2);
   static constexpr bool kAllowDP1 = kHasRG2_1 && (kHidden % 512 == 0);
   static constexpr bool kAllowDP2 = kHasRG2_2 && (kInter % 512 == 0);
-  static constexpr bool kPow2 =
-      (kItems1 & (kItems1 - 1)) == 0 && (kItems2 & (kItems2 - 1)) == 0 &&
-      (kRG2Items1 & (kRG2Items1 - 1)) == 0 && (kRG2Items2 & (kRG2Items2 - 1)) == 0;
+  static constexpr bool kPow2 = (kItems1 & (kItems1 - 1)) == 0 && (kItems2 & (kItems2 - 1)) == 0 &&
+                                (kRG2Items1 & (kRG2Items1 - 1)) == 0 && (kRG2Items2 & (kRG2Items2 - 1)) == 0;
 };
 
 struct alignas(64) Tmap {
@@ -1091,7 +1090,8 @@ __global__ void __launch_bounds__(384, 1) moe_prefill_kernel(const __grid_consta
             const int* src = p.ctr + (p.cl ? C_LB : C_TOT);
             const bool use_fast = (p.cl != 0) || (__ldcg(src + NE) <= p.cap - kSlotSlack);
             if (use_fast) {
-              for (int e = ctid; e < NE; e += 256) hist[e] = __ldcg(src + e);
+              for (int e = ctid; e < NE; e += 256)
+                hist[e] = __ldcg(src + e);
               bar_sync(1, 256);
               for (int e = ctid; e < NE; e += 256) {
                 const int c = hist[e];
@@ -1126,33 +1126,33 @@ __global__ void __launch_bounds__(384, 1) moe_prefill_kernel(const __grid_consta
       else if (kind == K_LIST)
         list_unit(p, d[1], ctid, hist);
       else if (kind >= 0) {
-#define ITEM_CASE(W)                                                                                           \
-  case W:                                                                                                      \
-    if (kind == K_G1) {                                                                                        \
-      if constexpr ((W) <= R2MAX && S::kAllowRG2_1) {                                                          \
-        item<S, W, true, ((W) <= 64 && S::kAllowDP1)>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);         \
-      } else if constexpr ((W) <= R2MAX && S::kMixRG2_1 > 0) {                                                 \
-        if (d[6]) {                                                                                            \
-          item<S, W, true, ((W) <= 64 && S::kAllowDP1)>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);       \
-        } else {                                                                                               \
-          item<S, W, false, false>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);                            \
-        }                                                                                                      \
-      } else {                                                                                                 \
-        item<S, W, false, false>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);                              \
-      }                                                                                                        \
-    } else {                                                                                                   \
-      if constexpr ((W) <= R2MAX && S::kAllowRG2_2) {                                                          \
-        item<S, W, true, ((W) <= 64 && S::kAllowDP2)>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);         \
-      } else if constexpr ((W) <= R2MAX && S::kMixRG2_2 > 0) {                                                 \
-        if (d[6]) {                                                                                            \
-          item<S, W, true, ((W) <= 64 && S::kAllowDP2)>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);       \
-        } else {                                                                                               \
-          item<S, W, false, false>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);                            \
-        }                                                                                                      \
-      } else {                                                                                                 \
-        item<S, W, false, false>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);                              \
-      }                                                                                                        \
-    }                                                                                                          \
+#define ITEM_CASE(W)                                                                                     \
+  case W:                                                                                                \
+    if (kind == K_G1) {                                                                                  \
+      if constexpr ((W) <= R2MAX && S::kAllowRG2_1) {                                                    \
+        item<S, W, true, ((W) <= 64 && S::kAllowDP1)>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);   \
+      } else if constexpr ((W) <= R2MAX && S::kMixRG2_1 > 0) {                                           \
+        if (d[6]) {                                                                                      \
+          item<S, W, true, ((W) <= 64 && S::kAllowDP1)>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph); \
+        } else {                                                                                         \
+          item<S, W, false, false>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);                      \
+        }                                                                                                \
+      } else {                                                                                           \
+        item<S, W, false, false>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);                        \
+      }                                                                                                  \
+    } else {                                                                                             \
+      if constexpr ((W) <= R2MAX && S::kAllowRG2_2) {                                                    \
+        item<S, W, true, ((W) <= 64 && S::kAllowDP2)>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);   \
+      } else if constexpr ((W) <= R2MAX && S::kMixRG2_2 > 0) {                                           \
+        if (d[6]) {                                                                                      \
+          item<S, W, true, ((W) <= 64 && S::kAllowDP2)>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph); \
+        } else {                                                                                         \
+          item<S, W, false, false>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);                      \
+        }                                                                                                \
+      } else {                                                                                           \
+        item<S, W, false, false>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);                        \
+      }                                                                                                  \
+    }                                                                                                    \
     break;
         switch (d[4]) {
           ITEM_CASE(32)
