@@ -318,6 +318,170 @@ class TestMistralLarge5DeterminismContract(CustomTestCase):
                         )._defers_checkpoint(req, 4, 4)
                     )
 
+    def test_opt_spec_sampling_determinism_and_nemotron4_guard(self):
+        from sglang.kernels.ops import sampling
+        from sglang.srt.layers.logits_processor import LogitsProcessor
+        from sglang.srt.models.nemotron_shortcut_mtp import (
+            NemotronShortcutForCausalLMMTP,
+            maybe_build_fp8_shadow_lm_head,
+        )
+        from sglang.srt.speculative import eagle_utils, spec_utils
+
+        class _StubLogitsProcessor(LogitsProcessor):
+            def __init__(self, *, is_m5: bool):
+                torch.nn.Module.__init__(self)
+                self._is_mistral_large_5 = is_m5
+                self._sharded_verify_eligible = True
+                self.final_logit_softcapping = None
+                self.sharded_verify = False
+                self.sharded_draft = False
+                self._sharded_verify_temperature_keys = False
+                self._sharded_verify_rejection_sampling = False
+
+        lp_m5 = _StubLogitsProcessor(is_m5=True)
+        lp_nem4 = _StubLogitsProcessor(is_m5=False)
+
+        with (
+            patch.object(
+                sampling, "_jit_softmax_hw_supported", return_value=(True, True)
+            ),
+            patch(
+                "sglang.srt.layers.logits_processor._runtime_optimized_vocab_shards_enabled",
+                return_value=False,
+            ),
+        ):
+            with (
+                _deterministic_exec_context(),
+                envs.SGLANG_MISTRAL5_OPT_SPEC_SAMPLING.override(True),
+            ):
+                self.assertTrue(sampling._use_jit_softmax())
+                lp_m5.enable_sharded_verify(rejection_sampling=True)
+                self.assertTrue(lp_m5.sharded_verify)
+                self.assertTrue(lp_m5._sharded_verify_rejection_sampling)
+                self.assertTrue(lp_m5.enable_sharded_draft(enabled=True))
+                # Nemotron4 must never opt into Mistral 5 sharded verify or draft.
+                lp_nem4.enable_sharded_verify(rejection_sampling=True)
+                self.assertFalse(lp_nem4.sharded_verify)
+                self.assertFalse(lp_nem4._sharded_verify_rejection_sampling)
+                self.assertFalse(lp_nem4.enable_sharded_draft(enabled=True))
+
+            with (
+                _deterministic_exec_context(),
+                envs.SGLANG_MISTRAL5_OPT_SPEC_SAMPLING.override(False),
+            ):
+                self.assertFalse(sampling._use_jit_softmax())
+                lp_m5.enable_sharded_verify(rejection_sampling=True)
+                self.assertFalse(lp_m5.sharded_verify)
+                self.assertFalse(lp_m5._sharded_verify_rejection_sampling)
+                self.assertFalse(lp_m5.enable_sharded_draft(enabled=True))
+                self.assertIsNone(
+                    maybe_build_fp8_shadow_lm_head(torch.nn.Linear(16, 16))
+                )
+
+            for label, det_flag, rl_target in _DETERMINISTIC_CASES:
+                with (
+                    self.subTest(mode=label),
+                    _deterministic_exec_context(
+                        enable_deterministic_inference=det_flag,
+                        rl_on_policy_target=rl_target,
+                    ),
+                    envs.SGLANG_MISTRAL5_OPT_SPEC_SAMPLING.override(True),
+                ):
+                    self.assertFalse(sampling._use_jit_softmax())
+                    lp_m5.enable_sharded_verify(rejection_sampling=True)
+                    self.assertFalse(lp_m5.sharded_verify)
+                    self.assertFalse(lp_m5._sharded_verify_rejection_sampling)
+                    self.assertFalse(lp_m5.enable_sharded_draft(enabled=True))
+                    self.assertIsNone(
+                        maybe_build_fp8_shadow_lm_head(torch.nn.Linear(16, 16))
+                    )
+
+        # Even when upstream master switch is ON, OPT_SPEC_SAMPLING=0 disables Mistral 5
+        # sharded verify while preserving upstream behavior for non-Mistral-5 models.
+        with (
+            patch(
+                "sglang.srt.layers.logits_processor._runtime_optimized_vocab_shards_enabled",
+                return_value=True,
+            ),
+            _deterministic_exec_context(),
+            envs.SGLANG_MISTRAL5_OPT_SPEC_SAMPLING.override(False),
+        ):
+            lp_m5.enable_sharded_verify(rejection_sampling=True)
+            self.assertFalse(lp_m5.sharded_verify)
+            lp_nem4.enable_sharded_verify(temperature_keys=True)
+            self.assertTrue(lp_nem4.sharded_verify)
+            self.assertTrue(lp_nem4._sharded_verify_temperature_keys)
+            self.assertFalse(lp_nem4._sharded_verify_rejection_sampling)
+
+        # EAGLE sharded rejection sampling gate rejects Nemotron4 and None (fail-closed)
+        # and accepts Mistral 5.
+        fake_spec = SimpleNamespace(
+            speculative_use_rejection_sampling=True,
+            speculative_use_block_verification=False,
+            speculative_accept_threshold_single=1.0,
+            speculative_accept_threshold_acc=1.0,
+        )
+        fake_verify = SimpleNamespace(tree_topk=1, draft_probs=torch.empty(1))
+        with (
+            patch.object(eagle_utils, "_is_cuda", True),
+            patch.object(eagle_utils, "_is_hip", False),
+            patch.object(eagle_utils, "get_spec", return_value=fake_spec),
+            patch.object(spec_utils, "SIMULATE_ACC_LEN", -1),
+            patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=SimpleNamespace(tp_group=object()),
+            ),
+            patch(
+                "sglang.srt.speculative.vocab_parallel_spec_sampling."
+                "has_spec_tiny_gather_workspace",
+                return_value=True,
+            ),
+            _deterministic_exec_context(),
+            envs.SGLANG_MISTRAL5_OPT_SPEC_SAMPLING.override(True),
+        ):
+            self.assertTrue(
+                eagle_utils._sharded_rejection_sampling_applies(
+                    verify_input=fake_verify,
+                    watermark=False,
+                    simulated_acc_len=None,
+                    hf_config=self._m5_config(),
+                )
+            )
+            self.assertFalse(
+                eagle_utils._sharded_rejection_sampling_applies(
+                    verify_input=fake_verify,
+                    watermark=False,
+                    simulated_acc_len=None,
+                    hf_config=self._nem4_config(),
+                )
+            )
+            self.assertFalse(
+                eagle_utils._sharded_rejection_sampling_applies(
+                    verify_input=fake_verify,
+                    watermark=False,
+                    simulated_acc_len=None,
+                    hf_config=None,
+                )
+            )
+
+        # Nemotron4 MTP must never build an Fp8ShadowLMHead.
+        class _StubNemotronShortcutMTP(NemotronShortcutForCausalLMMTP):
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+                self._is_mistral_large_5 = False
+                self.lm_head = None
+                self.draft_lm_head = None
+
+        nem4_mtp = _StubNemotronShortcutMTP()
+        with patch(
+            "sglang.srt.models.nemotron_shortcut_mtp.maybe_build_fp8_shadow_lm_head",
+            side_effect=AssertionError("Nemotron4 MTP must not build Fp8ShadowLMHead"),
+        ):
+            target_head = torch.nn.Linear(16, 16, bias=False)
+            nem4_mtp.set_lm_head_from_target(target_head)
+            self.assertIs(nem4_mtp.lm_head, target_head)
+            self.assertIsNone(nem4_mtp.draft_lm_head)
+
 
 if __name__ == "__main__":
     unittest.main()

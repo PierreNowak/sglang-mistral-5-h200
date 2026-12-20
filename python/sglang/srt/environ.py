@@ -2943,6 +2943,9 @@ class Envs:
     # PR 1: SM90 model infra (MXFP8 exact W8A16, tiny_gemm, breakable prefill CG,
     #       draft_extend CG, CUDA graph push-flush, Mamba prompt-end checkpoint).
     SGLANG_MISTRAL5_OPT_INFRA = EnvBool(True)
+    # PR 5: Speculative sampling (cross-arch vocab-parallel sharded verify & draft
+    #       proposal, draft-only Fp8ShadowLMHead, SM90 cluster softmax_jit + min_p).
+    SGLANG_MISTRAL5_OPT_SPEC_SAMPLING = EnvBool(True)
 
     # ===================================================================
     # Symmetric memory

@@ -19,11 +19,17 @@ from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
 )
+from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.runtime_context import mamba_track_grid
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_parallel,
+    get_spec,
+    mamba_track_grid,
+)
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.verify_accept import TreeAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
@@ -92,6 +98,51 @@ def bind_eagle_runtime_hooks(
             temperature_keys=hooks.local_keys
             is not STOCK_SPECULATIVE_RUNTIME_HOOKS.local_keys
         )
+    elif (
+        supports_sharded_verify
+        and len(processors) == 1
+        and envs.SGLANG_MISTRAL5_OPT_SPEC_SAMPLING.get()
+        and not batch_invariant_or_deterministic()
+        and get_spec().speculative_use_rejection_sampling
+        and not get_spec().speculative_use_block_verification
+        and get_spec().speculative_accept_threshold_single == 1.0
+        and get_spec().speculative_accept_threshold_acc == 1.0
+        and processors[0]._sharded_verify_eligible
+        and processors[0].final_logit_softcapping is None
+        and processors[0].logit_scale in (None, 1.0)
+    ):
+        from sglang.srt.configs.mistral_large_5 import is_mistral_large_5_config
+        from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+
+        target_hf_cfg = getattr(
+            getattr(target_worker, "model_config", None), "hf_config", None
+        )
+        lm_head = getattr(model, "lm_head", None)
+        if (
+            is_mistral_large_5_config(target_hf_cfg)
+            and isinstance(lm_head, VocabParallelEmbedding)
+            and lm_head.shard_indices.num_added_elements_padded == 0
+            and get_parallel().tp_size > 1
+            and get_parallel().attn_dp_size == 1
+        ):
+            processors[0].enable_sharded_verify(rejection_sampling=True)
+            if processors[0].sharded_verify:
+                from sglang.srt.speculative.vocab_parallel_spec_sampling import (
+                    init_spec_tiny_gather_workspace,
+                )
+
+                max_bs = max(
+                    get_exec().graph.cuda_graph_config.decode.bs or [],
+                    default=64,
+                )
+                num_draft = get_spec().speculative_num_draft_tokens or 4
+                init_spec_tiny_gather_workspace(
+                    tp_group=get_parallel().tp_group,
+                    device=torch.device(target_worker.device),
+                    max_bs=max(max_bs, 128),
+                    num_draft_tokens=num_draft,
+                    base_seed=int(getattr(get_exec(), "random_seed", 0) or 0),
+                )
     return hooks
 
 
@@ -542,6 +593,8 @@ def build_eagle_verify_input(
         seq_lens_sum=None,
         seq_lens_cpu=None,
         draft_probs=draft_probs,
+        draft_probs_layout=getattr(draft_input, "draft_probs_layout", None),
+        draft_probs_v_pad=getattr(draft_input, "draft_probs_v_pad", 0),
         prepared_out_cache_loc=prepared_out_cache_loc,
         prepared_mrope_positions=prepared_mrope_positions,
     )
@@ -615,6 +668,7 @@ def accept_draft_tree(
     uno_target_max_top_k: Optional[int] = None,
     simulated_acc_len_rng: Optional[torch.Generator] = None,
     sparse_bonus_argmax: bool = False,
+    hf_config: Any = None,
 ) -> TreeAccept:
     """eagle_sample, with the runtime hooks' local keys under the NV mega runtime."""
     local_keys = None
@@ -644,6 +698,7 @@ def accept_draft_tree(
         simulated_acc_len_rng=simulated_acc_len_rng,
         sparse_bonus_argmax=sparse_bonus_argmax,
         local_keys=local_keys,
+        hf_config=hf_config,
     )
     return TreeAccept(
         tokens=predict, accept_lens=accept_lens, accept_index=accept_index
@@ -833,6 +888,9 @@ def run_eagle_verify(
         uno_target_max_top_k=uno_target_max_top_k,
         simulated_acc_len_rng=simulated_acc_len_rng,
         sparse_bonus_argmax=sparse_bonus_argmax,
+        hf_config=getattr(
+            getattr(target_worker, "model_config", None), "hf_config", None
+        ),
     )
     accept = verify.commit(accept, logits_output=logits_output)
     predict, accept_lens, accept_index = (

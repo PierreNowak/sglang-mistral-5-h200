@@ -30,8 +30,9 @@ def cake_softmax(logits: torch.Tensor) -> torch.Tensor:
     return get_kernel("sampling.softmax", KernelBackend.CAKE)(logits)
 
 
-# The JIT softmax's config model is fit on the SM100 family only.
-_JIT_SOFTMAX_CAPABILITY = CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 10))
+# Cluster-launch JIT softmax supports Hopper (SM90) and Blackwell (SM100/SM103).
+_JIT_SOFTMAX_CAPABILITY = CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(10, 10))
+_SM90_CAPABILITY = CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))
 
 for _op in ("sampling.softmax", "sampling.softmax_sample"):
     register_op(
@@ -57,21 +58,44 @@ register_op(
 
 
 @functools.cache
+def _jit_softmax_hw_supported() -> tuple[bool, bool]:
+    info = PlatformInfo.detect()
+    return (
+        _JIT_SOFTMAX_CAPABILITY.is_satisfied_by(info),
+        _SM90_CAPABILITY.is_satisfied_by(info),
+    )
+
+
 def _use_jit_softmax() -> bool:
-    return _JIT_SOFTMAX_CAPABILITY.is_satisfied_by(PlatformInfo.detect())
+    supported, is_sm90 = _jit_softmax_hw_supported()
+    if not supported:
+        return False
+    if is_sm90:
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.quantization.mxfp8_input import (
+            batch_invariant_or_deterministic,
+        )
+
+        return (
+            envs.SGLANG_MISTRAL5_OPT_SPEC_SAMPLING.get()
+            and not batch_invariant_or_deterministic()
+        )
+    return True
 
 
 def softmax(
     logits: torch.Tensor,
     temperatures: Optional[torch.Tensor] = None,
     *,
+    min_ps: Optional[torch.Tensor] = None,
     rows_per_request: int = 1,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """``softmax(logits / T)`` per row in fp32, into ``out`` (in place when ``out is logits``).
+    """``softmax(logits / T)`` per row in fp32 (with optional fused ``min_p``
+    filtering and renormalization), into ``out`` (in place when ``out is logits``).
 
-    ``temperatures`` holds one value per request, each covering ``rows_per_request``
-    consecutive rows.
+    ``temperatures`` and ``min_ps`` each hold one value per request, covering
+    ``rows_per_request`` consecutive rows.
     """
     import torch
 
@@ -80,7 +104,11 @@ def softmax(
 
         if softmax_jit.can_softmax(logits, out):
             return softmax_jit.softmax(
-                logits, temperatures, rows_per_request=rows_per_request, out=out
+                logits,
+                temperatures,
+                min_ps=min_ps,
+                rows_per_request=rows_per_request,
+                out=out,
             )
     if temperatures is not None and rows_per_request > 1:
         temperatures = temperatures.repeat_interleave(rows_per_request, dim=0)
@@ -99,7 +127,25 @@ def softmax(
             probs = cake_softmax(logits)
         else:
             probs = torch.softmax(logits, dim=-1)
+    if min_ps is not None:
+        mp = (
+            min_ps.repeat_interleave(rows_per_request, dim=0)
+            if rows_per_request > 1
+            else min_ps
+        )
+        probs.masked_fill_(probs < probs.amax(dim=-1, keepdim=True) * mp[:, None], 0.0)
+        probs.div_(probs.sum(dim=-1, keepdim=True))
     return probs if out is None else out.copy_(probs)
+
+
+def can_softmax_min_p(logits: torch.Tensor) -> bool:
+    """Whether SM90 JIT softmax handles ``logits`` with fused ``min_p``."""
+    _, is_sm90 = _jit_softmax_hw_supported()
+    if not (logits.is_cuda and is_sm90 and _use_jit_softmax()):
+        return False
+    from sglang.kernels.ops.sampling import softmax_jit
+
+    return softmax_jit.can_softmax(logits, None)
 
 
 def can_softmax_sample(vocab_size: int) -> bool:

@@ -27,13 +27,16 @@ logger = logging.getLogger(__name__)
 VocabShard = VocabShardView
 
 
-def spec_allows_vocab_shards(spec) -> bool:
+def spec_allows_vocab_shards(spec, *, allow_rejection_sampling: bool = False) -> bool:
     """Whether the server's verify rule can accept or reject on shard keys."""
-    return (
-        not spec.speculative_use_rejection_sampling
-        and spec.speculative_accept_threshold_single == 1.0
-        and spec.speculative_accept_threshold_acc == 1.0
-    )
+    if (
+        spec.speculative_accept_threshold_single != 1.0
+        or spec.speculative_accept_threshold_acc != 1.0
+    ):
+        return False
+    if not spec.speculative_use_rejection_sampling:
+        return True
+    return allow_rejection_sampling and not spec.speculative_use_block_verification
 
 
 def sampling_allows_vocab_shards(
@@ -41,17 +44,22 @@ def sampling_allows_vocab_shards(
     *,
     return_logprob: bool,
     has_local_keys: bool,
+    allow_rejection_sampling: bool = False,
 ) -> bool:
     """Whether a verify batch's sampling parameters can consume vocabulary shards.
 
     Greedy rows are bitwise-preserving. Temperature-only rows need a local key
-    policy. Anything that reads or edits full logits needs the gathered logits.
+    policy. Rejection sampling with T >= 0 and min_p >= 0 (no top_k/top_p) is
+    handled directly on vocab shards when ``allow_rejection_sampling`` is set.
+    Anything that reads or edits full logits stays on the gathered path.
     """
-    return (
-        not return_logprob
-        and not facts.edits_logits
-        and (facts.all_greedy or (has_local_keys and not facts.truncates))
-    )
+    if return_logprob or facts.edits_logits:
+        return False
+    if facts.all_greedy:
+        return True
+    if allow_rejection_sampling and not facts.need_top_k and not facts.need_top_p:
+        return True
+    return has_local_keys and not facts.truncates
 
 
 # key of (-inf, token id 0xFFFFFFFF): below every real column's key
