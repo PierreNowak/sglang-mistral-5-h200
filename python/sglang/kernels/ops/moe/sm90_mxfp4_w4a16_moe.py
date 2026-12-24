@@ -15,21 +15,110 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Weight packer and expert-cap selector for SM90 W4A16 MXFP4 fused MoE.
+"""JIT launcher and weight packer for SM90 W4A16 MXFP4 persistent fused MoE.
 
-Supports non-gated unary clamped-ReLU^2 (limit=16.0) MXFP4 (E2M1 weights with
-per-32 UE8M0 scales) routed experts on Hopper (SM90 / H100 / H200).
+Supports non-gated unary soft-clamped ReLU^2 (``16 * tanh(x / 16) -> BF16 -> relu^2``)
+MXFP4 (E2M1 weights with per-32 UE8M0 scales) routed experts on Hopper
+(SM90 / H100 / H200), compiled through SGLang's ``load_jit`` TVM-FFI toolchain.
 
 Kernel sources: ``kernels/jit/csrc/moe/sm90_mxfp4_w4a16/``.
+
+Note: ``sglang.srt.*`` and TVM-FFI JIT helpers are imported lazily inside
+functions so CPU-only callers (such as weight-packing unit tests) import this
+module with zero CUDA/SRT dependencies.
 """
 
 from __future__ import annotations
 
 import functools
+import logging
+from typing import TYPE_CHECKING, Any
 
 import torch
 
+if TYPE_CHECKING:
+    from tvm_ffi.module import Module
+
+logger = logging.getLogger(__name__)
+
+_SUPPORTED_CLAMP_LIMIT = 16.0
+_MAX_SUPPORTED_EXPERTS = 512
+_MAX_SUPPORTED_TOPK = 16
+
+_MXFP4_WEIGHT_DTYPES: tuple[torch.dtype, ...] = tuple(
+    dt
+    for name in ("uint8", "float4_e2m1fn_x2")
+    if (dt := getattr(torch, name, None)) is not None
+)
+_MXFP4_SCALE_DTYPES: tuple[torch.dtype, ...] = tuple(
+    dt
+    for name in ("uint8", "float8_e8m0fnu")
+    if (dt := getattr(torch, name, None)) is not None
+)
+
+# Shared per-device decode workspace and persistent parity counters. Safe across
+# serialized MoE layers on one stream; concurrent multi-stream MoE launches on
+# the same device are not supported.
+_WORKSPACE_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 _ENC_TABLE_CACHE: dict[torch.device, torch.Tensor] = {}
+_LOGGED_SHAPES: set[tuple[int, int, int, int, int]] = set()
+
+
+class Sm90Mxfp4XdecLayerState:
+    """Packed MXFP4 weights and compiled JIT kernel handles for one MoE layer."""
+
+    __slots__ = (
+        "w13_packed",
+        "gs13",
+        "w2_packed",
+        "gs2",
+        "num_local_experts",
+        "num_global_experts",
+        "hidden_size",
+        "intermediate_size",
+        "expert_cap",
+        "max_chunk_m",
+        "top_k",
+        "decode_mod",
+        "prefill_mod",
+        "decode_ws",
+        "decode_ctr",
+    )
+
+    def __init__(
+        self,
+        *,
+        w13_packed: torch.Tensor,
+        gs13: torch.Tensor,
+        w2_packed: torch.Tensor,
+        gs2: torch.Tensor,
+        num_local_experts: int,
+        num_global_experts: int = 0,
+        hidden_size: int,
+        intermediate_size: int,
+        expert_cap: int,
+        max_chunk_m: int,
+        top_k: int,
+        decode_mod: Any = None,
+        prefill_mod: Any = None,
+        decode_ws: torch.Tensor | None = None,
+        decode_ctr: torch.Tensor | None = None,
+    ) -> None:
+        self.w13_packed = w13_packed
+        self.gs13 = gs13
+        self.w2_packed = w2_packed
+        self.gs2 = gs2
+        self.num_local_experts = num_local_experts
+        self.num_global_experts = num_global_experts or num_local_experts
+        self.hidden_size = hidden_size
+        self.intermediate_size = intermediate_size
+        self.expert_cap = expert_cap
+        self.max_chunk_m = max_chunk_m
+        self.top_k = top_k
+        self.decode_mod = decode_mod
+        self.prefill_mod = prefill_mod
+        self.decode_ws = decode_ws
+        self.decode_ctr = decode_ctr
 
 
 def _decoded(pair: int) -> int:
@@ -99,6 +188,50 @@ def select_expert_cap(num_local_experts: int) -> tuple[int, int]:
     if num_local_experts <= 128:
         return 128, 1024
     return 512, 512
+
+
+@functools.cache
+def _load_decode_module(
+    hidden_size: int, intermediate_size: int, expert_cap: int
+) -> Module:
+    from sglang.kernels.jit.utils import load_jit, make_cpp_args
+
+    args = make_cpp_args(hidden_size, intermediate_size)
+    cls = f"sm90_mxfp4_w4a16_moe::Sm90Mxfp4DecodeMoE<{args}>"
+    return load_jit(
+        "sm90_mxfp4_w4a16_decode",
+        *args,
+        f"e{expert_cap}",
+        cuda_files=["moe/sm90_mxfp4_w4a16/decode_entry.cuh"],
+        cuda_wrappers=[
+            ("run", f"{cls}::run"),
+            ("workspace_bytes", f"{cls}::workspace_bytes"),
+            ("counter_words", f"{cls}::counter_words"),
+        ],
+        extra_cuda_cflags=[f"-DSGLANG_SM90_MXFP4_MAX_LOCAL_EXPERTS={expert_cap}"],
+        cuda_arch_policy="specific",
+    )
+
+
+def _get_workspace(
+    *, device: torch.device, decode_mod: Any, max_chunk_m: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    req_bytes = int(decode_mod.workspace_bytes(max_chunk_m))
+    req_ctr = int(decode_mod.counter_words())
+    entry = _WORKSPACE_CACHE.get((dev_idx, req_ctr))
+    if entry is not None and entry[0].numel() >= req_bytes:
+        return entry
+    # Preserve existing counter buffer if already allocated (keeps parity state intact
+    # across serialized launches; decode.cuh advances counters monotonically per call).
+    ctr = (
+        entry[1]
+        if entry is not None
+        else torch.zeros(req_ctr, dtype=torch.int32, device=device)
+    )
+    ws = torch.empty(req_bytes, dtype=torch.uint8, device=device)
+    _WORKSPACE_CACHE[(dev_idx, req_ctr)] = (ws, ctr)
+    return ws, ctr
 
 
 def _pack_mxfp4_batch(
@@ -214,3 +347,267 @@ def pack_mxfp4_weights(
         packed[e0:e1].copy_(p_blk)
         gs[e0:e1].copy_(g_blk)
     return packed, gs
+
+
+def can_use_sm90_mxfp4_xdec(layer: torch.nn.Module) -> bool:
+    """Return True if this FusedMoE layer satisfies every SM90 MXFP4 invariant.
+
+    Note: ``prepare_sm90_mxfp4_xdec_layer`` replaces raw ``w13_weight`` /
+    ``w2_weight`` parameters in place, so callers must not enable this path
+    alongside dynamic weight-rebalancing/refit flows (e.g. EPLB) that read the
+    raw checkpoint tensors after load. Activation clamp uses soft-clamp
+    ``16 * tanh(x / 16) -> BF16 -> relu^2``.
+    """
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+    from sglang.srt.layers.quantization.mxfp8_input import (
+        batch_invariant_or_deterministic,
+    )
+
+    if not envs.SGLANG_USE_SM90_MXFP4_W4A16_MOE.get():
+        return False
+    if batch_invariant_or_deterministic():
+        return False
+    if not torch.cuda.is_available():
+        return False
+
+    w13 = getattr(layer, "w13_weight", None)
+    s13 = getattr(layer, "w13_weight_scale", None)
+    w2 = getattr(layer, "w2_weight", None)
+    s2 = getattr(layer, "w2_weight_scale", None)
+    if w13 is None or s13 is None or w2 is None or s2 is None:
+        return False
+    if (
+        w13.dtype not in _MXFP4_WEIGHT_DTYPES
+        or w2.dtype not in _MXFP4_WEIGHT_DTYPES
+        or s13.dtype not in _MXFP4_SCALE_DTYPES
+        or s2.dtype not in _MXFP4_SCALE_DTYPES
+    ):
+        return False
+
+    if not (w13.is_cuda and s13.is_cuda and w2.is_cuda and s2.is_cuda) or not (
+        w13.device == s13.device == w2.device == s2.device
+    ):
+        return False
+
+    if torch.cuda.get_device_capability(w13.device) != (9, 0):
+        return False
+
+    cfg = getattr(layer, "moe_runner_config", None)
+    if cfg is None:
+        return False
+    if cfg.is_gated:
+        return False
+    if cfg.activation != "relu2":
+        return False
+    if (
+        cfg.gemm1_clamp_limit is None
+        or abs(float(cfg.gemm1_clamp_limit) - _SUPPORTED_CLAMP_LIMIT) > 1e-6
+    ):
+        return False
+    if layer.params_dtype != torch.bfloat16:
+        return False
+    if getattr(layer, "with_bias", False):
+        return False
+    if layer.num_local_experts > _MAX_SUPPORTED_EXPERTS:
+        return False
+    if cfg.top_k > _MAX_SUPPORTED_TOPK:
+        return False
+    if layer.hidden_size % 256 != 0 or layer.intermediate_size_per_partition % 256 != 0:
+        return False
+    if (
+        layer.hidden_size // 256 > 32
+        or layer.intermediate_size_per_partition // 256 > 32
+    ):
+        return False
+    if not get_moe_a2a_backend().is_none():
+        return False
+    return True
+
+
+def prepare_sm90_mxfp4_xdec_layer(layer: torch.nn.Module) -> None:
+    """Pack raw checkpoint MXFP4 weights into SM90 layout in place (steady-state zero dual storage)."""
+    hidden_size = int(layer.hidden_size)
+    intermediate_size = int(layer.intermediate_size_per_partition)
+    num_local_experts = int(layer.num_local_experts)
+    num_global_experts = int(getattr(layer, "num_experts", num_local_experts))
+    top_k = int(layer.moe_runner_config.top_k)
+    expert_cap, max_chunk_m = select_expert_cap(num_local_experts)
+
+    decode_mod = _load_decode_module(hidden_size, intermediate_size, expert_cap)
+
+    w13_u8 = layer.w13_weight.data.view(torch.uint8)
+    s13_u8 = layer.w13_weight_scale.data.view(torch.uint8)
+    w13_packed, gs13 = pack_mxfp4_weights(
+        weight_u8=w13_u8, scale_u8=s13_u8, permute_g1_slab=True
+    )
+    del w13_u8, s13_u8
+    delattr(layer, "w13_weight")
+    delattr(layer, "w13_weight_scale")
+    torch.cuda.empty_cache()
+
+    w2_u8 = layer.w2_weight.data.view(torch.uint8)
+    s2_u8 = layer.w2_weight_scale.data.view(torch.uint8)
+    w2_packed, gs2 = pack_mxfp4_weights(weight_u8=w2_u8, scale_u8=s2_u8)
+    del w2_u8, s2_u8
+    delattr(layer, "w2_weight")
+    delattr(layer, "w2_weight_scale")
+    torch.cuda.empty_cache()
+
+    layer.register_parameter(
+        "w13_xdec_weight", torch.nn.Parameter(w13_packed, requires_grad=False)
+    )
+    layer.register_parameter(
+        "w13_xdec_gs", torch.nn.Parameter(gs13, requires_grad=False)
+    )
+    layer.register_parameter(
+        "w2_xdec_weight", torch.nn.Parameter(w2_packed, requires_grad=False)
+    )
+    layer.register_parameter("w2_xdec_gs", torch.nn.Parameter(gs2, requires_grad=False))
+
+    # Pre-allocate shared per-device workspace before KV cache profiling.
+    ws, ctr = _get_workspace(
+        device=w13_packed.device, decode_mod=decode_mod, max_chunk_m=max_chunk_m
+    )
+
+    layer.sm90_mxfp4_xdec_state = Sm90Mxfp4XdecLayerState(
+        w13_packed=w13_packed,
+        gs13=gs13,
+        w2_packed=w2_packed,
+        gs2=gs2,
+        num_local_experts=num_local_experts,
+        num_global_experts=num_global_experts,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        expert_cap=expert_cap,
+        max_chunk_m=max_chunk_m,
+        top_k=top_k,
+        decode_mod=decode_mod,
+        decode_ws=ws,
+        decode_ctr=ctr,
+    )
+    log_key = (
+        hidden_size,
+        intermediate_size,
+        num_local_experts,
+        expert_cap,
+        max_chunk_m,
+    )
+    if log_key not in _LOGGED_SHAPES:
+        _LOGGED_SHAPES.add(log_key)
+        logger.info(
+            "Enabled SM90 persistent W4A16 MXFP4 fused MoE "
+            "(H=%d, I=%d, E_local=%d, cap=%d, max_chunk_m=%d).",
+            hidden_size,
+            intermediate_size,
+            num_local_experts,
+            expert_cap,
+            max_chunk_m,
+        )
+
+
+def run_sm90_mxfp4_xdec_moe(
+    *,
+    state: Sm90Mxfp4XdecLayerState,
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    routed_scaling_factor: float | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run SM90 persistent W4A16 MXFP4 MoE, chunking large batches automatically.
+
+    Ownership of ``routed_scaling_factor``: when provided (and ``!= 1.0``),
+    this function multiplies ``topk_weights`` by ``routed_scaling_factor``; the
+    caller must not also pre-scale ``topk_weights`` or post-scale ``out``.
+    """
+    if state.decode_mod is None:
+        raise ValueError("state.decode_mod must be initialized before running MoE")
+    if hidden_states.dtype != torch.bfloat16:
+        raise ValueError(
+            f"hidden_states must be torch.bfloat16, got {hidden_states.dtype}"
+        )
+    if state.top_k <= 0 or state.top_k > _MAX_SUPPORTED_TOPK:
+        raise ValueError(
+            f"state.top_k must be in [1, {_MAX_SUPPORTED_TOPK}], got {state.top_k}"
+        )
+    x = hidden_states.reshape(-1, state.hidden_size).contiguous()
+    M = x.shape[0]
+    if topk_ids.shape != (M, state.top_k) or topk_weights.shape != (M, state.top_k):
+        raise ValueError(
+            f"topk_ids/topk_weights shape mismatch: got {tuple(topk_ids.shape)} / "
+            f"{tuple(topk_weights.shape)}, expected ({M}, {state.top_k})"
+        )
+    if out is not None:
+        if (
+            out.shape != (M, state.hidden_size)
+            or out.dtype != torch.bfloat16
+            or not out.is_contiguous()
+            or out.device != x.device
+        ):
+            raise ValueError(
+                f"out mismatch: got shape={tuple(out.shape)} dtype={out.dtype} "
+                f"contiguous={out.is_contiguous()} device={out.device}, expected "
+                f"shape=({M}, {state.hidden_size}) dtype=torch.bfloat16 "
+                f"contiguous=True device={x.device}"
+            )
+    if M == 0:
+        if out is not None:
+            return out
+        return torch.empty(
+            (0, state.hidden_size), dtype=torch.bfloat16, device=x.device
+        )
+    ids = (
+        topk_ids
+        if topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()
+        else topk_ids.to(torch.int32).contiguous()
+    )
+    tw = (
+        topk_weights
+        if topk_weights.dtype == torch.float32 and topk_weights.is_contiguous()
+        else topk_weights.to(torch.float32).contiguous()
+    )
+    if routed_scaling_factor is not None and float(routed_scaling_factor) != 1.0:
+        tw = tw * float(routed_scaling_factor)
+
+    if out is None:
+        out = torch.empty((M, state.hidden_size), dtype=torch.bfloat16, device=x.device)
+    if state.decode_ws is not None and state.decode_ctr is not None:
+        ws, ctr = state.decode_ws, state.decode_ctr
+    else:
+        ws, ctr = _get_workspace(
+            device=x.device, decode_mod=state.decode_mod, max_chunk_m=state.max_chunk_m
+        )
+
+    if M <= state.max_chunk_m:
+        state.decode_mod.run(
+            x,
+            ids,
+            tw,
+            state.w13_packed,
+            state.gs13,
+            state.w2_packed,
+            state.gs2,
+            out,
+            ws,
+            ctr,
+            state.num_local_experts,
+        )
+        return out
+
+    for m0 in range(0, M, state.max_chunk_m):
+        m1 = min(m0 + state.max_chunk_m, M)
+        state.decode_mod.run(
+            x[m0:m1],
+            ids[m0:m1],
+            tw[m0:m1],
+            state.w13_packed,
+            state.gs13,
+            state.w2_packed,
+            state.gs2,
+            out[m0:m1],
+            ws,
+            ctr,
+            state.num_local_experts,
+        )
+    return out
