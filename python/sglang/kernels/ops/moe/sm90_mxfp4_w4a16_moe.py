@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import functools
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 
@@ -44,6 +44,54 @@ logger = logging.getLogger(__name__)
 _SUPPORTED_CLAMP_LIMIT = 16.0
 _MAX_SUPPORTED_EXPERTS = 512
 _MAX_SUPPORTED_TOPK = 16
+_PREFILL_MIN_M = 896
+_PREFILL_CHUNK_TOKENS = 8192
+_PREFILL_MAX_M = 8192
+_PREFILL_EP_CHUNK_TOKENS = 10240
+_PREFILL_EP_MAX_M = 32768
+
+
+class _PrefillWorkspace(NamedTuple):
+    xt: torch.Tensor
+    h: torch.Tensor
+    maps: torch.Tensor
+    recv: torch.Tensor
+    rev: torch.Tensor
+    ucnt: torch.Tensor
+    ctr: torch.Tensor
+    max_m: int
+    chunk: int
+    plan_buf: torch.Tensor
+
+
+def _prefill_min_m(max_chunk_m: int, intermediate_size: int) -> int:
+    """Minimum token count to dispatch to the 2-CTA prefill kernel.
+
+    For wide-intermediate shapes (``intermediate_size >= 6144``, ``E_local <= 128``),
+    dispatch to 2-CTA prefill starting at ``M >= 768``; for narrower shapes with
+    ``E_local <= 128`` (``max_chunk_m >= 1024``), use ``1025``; for ``E_local > 128``
+    (``max_chunk_m == 512``), use ``896``.
+    """
+    if max_chunk_m >= 1024 and intermediate_size >= 6144:
+        return 768
+    return 1025 if max_chunk_m >= 1024 else _PREFILL_MIN_M
+
+
+def _prefill_workspace_dims(
+    expert_cap: int, num_global_experts: int = 0
+) -> tuple[int, int]:
+    """Return ``(max_m, chunk_tokens)`` for the shared prefill workspace.
+
+    When ``expert_cap <= 128`` and ``num_global_experts >= 4 * expert_cap``
+    (EP>=4 sharded MoE), <=25% of routes are local per rank. Sizing
+    ``max_m=32768`` with ``chunk_tokens=10240`` lets a 32K prefill chunk execute
+    in a single weight-streaming wave while ``prefill.cuh`` automatically slices
+    into multiple kernel waves if a skewed batch exceeds the slot budget.
+    """
+    if expert_cap <= 128 and num_global_experts >= 4 * expert_cap:
+        return _PREFILL_EP_MAX_M, _PREFILL_EP_CHUNK_TOKENS
+    return _PREFILL_MAX_M, _PREFILL_CHUNK_TOKENS
+
 
 _MXFP4_WEIGHT_DTYPES: tuple[torch.dtype, ...] = tuple(
     dt
@@ -60,6 +108,7 @@ _MXFP4_SCALE_DTYPES: tuple[torch.dtype, ...] = tuple(
 # serialized MoE layers on one stream; concurrent multi-stream MoE launches on
 # the same device are not supported.
 _WORKSPACE_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_PREFILL_WS_CACHE: dict[tuple[int, int, int, int, int, int], _PrefillWorkspace] = {}
 _ENC_TABLE_CACHE: dict[torch.device, torch.Tensor] = {}
 _LOGGED_SHAPES: set[tuple[int, int, int, int, int]] = set()
 
@@ -83,6 +132,7 @@ class Sm90Mxfp4XdecLayerState:
         "prefill_mod",
         "decode_ws",
         "decode_ctr",
+        "prefill_min_m",
     )
 
     def __init__(
@@ -119,6 +169,7 @@ class Sm90Mxfp4XdecLayerState:
         self.prefill_mod = prefill_mod
         self.decode_ws = decode_ws
         self.decode_ctr = decode_ctr
+        self.prefill_min_m = _prefill_min_m(max_chunk_m, intermediate_size)
 
 
 def _decoded(pair: int) -> int:
@@ -211,6 +262,105 @@ def _load_decode_module(
         extra_cuda_cflags=[f"-DSGLANG_SM90_MXFP4_MAX_LOCAL_EXPERTS={expert_cap}"],
         cuda_arch_policy="specific",
     )
+
+
+@functools.cache
+def _load_prefill_module(
+    hidden_size: int, intermediate_size: int, expert_cap: int
+) -> Module:
+    from sglang.kernels.jit.utils import load_jit, make_cpp_args
+
+    args = make_cpp_args(hidden_size, intermediate_size)
+    cls = f"sm90_mxfp4_w4a16_moe::Sm90Mxfp4PrefillMoE<{args}>"
+    return load_jit(
+        "sm90_mxfp4_w4a16_prefill",
+        *args,
+        f"e{expert_cap}",
+        cuda_files=["moe/sm90_mxfp4_w4a16/prefill_entry.cuh"],
+        cuda_wrappers=[
+            ("init", f"{cls}::init"),
+            ("run", f"{cls}::run"),
+            ("counter_words", f"{cls}::counter_words"),
+            ("map_bytes", f"{cls}::map_bytes"),
+            ("plan_bytes", f"{cls}::plan_bytes"),
+            ("max_chunk_tokens", f"{cls}::max_chunk_tokens"),
+            ("ucnt_stride", f"{cls}::ucnt_stride"),
+            ("slots", f"{cls}::slots"),
+        ],
+        extra_cuda_cflags=[f"-DSGLANG_SM90_MXFP4_MAX_LOCAL_EXPERTS={expert_cap}"],
+        cuda_arch_policy="specific",
+    )
+
+
+def _get_prefill_workspace(
+    *,
+    device: torch.device,
+    prefill_mod: Any,
+    hidden_size: int,
+    intermediate_size: int,
+    expert_cap: int,
+    top_k: int,
+    num_global_experts: int = 0,
+) -> _PrefillWorkspace:
+    """Return a fixed-size prefill workspace cached per device and shape.
+
+    Allocated once during ``prepare_sm90_mxfp4_xdec_layer()`` before KV cache
+    sizing and never reallocated or freed at runtime (batches with
+    ``M > max_m`` are chunked into slices of at most ``max_m`` tokens).
+    """
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (
+        dev_idx,
+        hidden_size,
+        intermediate_size,
+        expert_cap,
+        top_k,
+        num_global_experts,
+    )
+    cached = _PREFILL_WS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    max_m, default_chunk = _prefill_workspace_dims(expert_cap, num_global_experts)
+    max_kernel_chunk = int(prefill_mod.max_chunk_tokens())
+    chunk = min(default_chunk, max_kernel_chunk)
+    chunk = min(max_kernel_chunk, max(128, (chunk // 128) * 128))
+    slots = int(prefill_mod.slots(chunk, top_k))
+    xt = torch.empty((slots, hidden_size), dtype=torch.bfloat16, device=device)
+    h = torch.empty((slots, intermediate_size), dtype=torch.bfloat16, device=device)
+    maps = torch.empty(int(prefill_mod.map_bytes()), dtype=torch.uint8, device=device)
+    prefill_mod.init(xt, h, maps)
+    recv = torch.empty((top_k, max_m, hidden_size), dtype=torch.bfloat16, device=device)
+    # prefill.cuh indexes `rev` with hardcoded stride kTopKSlots (_MAX_SUPPORTED_TOPK=16).
+    rev = torch.empty(
+        (expert_cap + 1) * _MAX_SUPPORTED_TOPK * max_m,
+        dtype=torch.int32,
+        device=device,
+    )
+    ucnt = torch.empty(
+        ((max_m + 127) // 128) * int(prefill_mod.ucnt_stride()),
+        dtype=torch.int32,
+        device=device,
+    )
+    ctr = torch.zeros(
+        int(prefill_mod.counter_words()), dtype=torch.int32, device=device
+    )
+    plan_buf = torch.empty(
+        int(prefill_mod.plan_bytes()), dtype=torch.uint8, device=device
+    )
+    entry = _PrefillWorkspace(
+        xt=xt,
+        h=h,
+        maps=maps,
+        recv=recv,
+        rev=rev,
+        ucnt=ucnt,
+        ctr=ctr,
+        max_m=max_m,
+        chunk=chunk,
+        plan_buf=plan_buf,
+    )
+    _PREFILL_WS_CACHE[key] = entry
+    return entry
 
 
 def _get_workspace(
@@ -435,6 +585,7 @@ def prepare_sm90_mxfp4_xdec_layer(layer: torch.nn.Module) -> None:
     expert_cap, max_chunk_m = select_expert_cap(num_local_experts)
 
     decode_mod = _load_decode_module(hidden_size, intermediate_size, expert_cap)
+    prefill_mod = _load_prefill_module(hidden_size, intermediate_size, expert_cap)
 
     w13_u8 = layer.w13_weight.data.view(torch.uint8)
     s13_u8 = layer.w13_weight_scale.data.view(torch.uint8)
@@ -465,9 +616,18 @@ def prepare_sm90_mxfp4_xdec_layer(layer: torch.nn.Module) -> None:
     )
     layer.register_parameter("w2_xdec_gs", torch.nn.Parameter(gs2, requires_grad=False))
 
-    # Pre-allocate shared per-device workspace before KV cache profiling.
+    # Pre-allocate shared per-device workspaces before KV cache profiling.
     ws, ctr = _get_workspace(
         device=w13_packed.device, decode_mod=decode_mod, max_chunk_m=max_chunk_m
+    )
+    _get_prefill_workspace(
+        device=w13_packed.device,
+        prefill_mod=prefill_mod,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        expert_cap=expert_cap,
+        top_k=top_k,
+        num_global_experts=num_global_experts,
     )
 
     layer.sm90_mxfp4_xdec_state = Sm90Mxfp4XdecLayerState(
@@ -483,6 +643,7 @@ def prepare_sm90_mxfp4_xdec_layer(layer: torch.nn.Module) -> None:
         max_chunk_m=max_chunk_m,
         top_k=top_k,
         decode_mod=decode_mod,
+        prefill_mod=prefill_mod,
         decode_ws=ws,
         decode_ctr=ctr,
     )
@@ -578,6 +739,62 @@ def run_sm90_mxfp4_xdec_moe(
         ws, ctr = _get_workspace(
             device=x.device, decode_mod=state.decode_mod, max_chunk_m=state.max_chunk_m
         )
+
+    if (
+        M >= state.prefill_min_m
+        and state.prefill_mod is not None
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        pws = _get_prefill_workspace(
+            device=x.device,
+            prefill_mod=state.prefill_mod,
+            hidden_size=state.hidden_size,
+            intermediate_size=state.intermediate_size,
+            expert_cap=state.expert_cap,
+            top_k=state.top_k,
+            num_global_experts=state.num_global_experts,
+        )
+        for m0 in range(0, M, pws.max_m):
+            m1 = min(m0 + pws.max_m, M)
+            slice_m = m1 - m0
+            if slice_m >= state.prefill_min_m:
+                state.prefill_mod.run(
+                    x[m0:m1],
+                    ids[m0:m1],
+                    tw[m0:m1],
+                    state.w13_packed,
+                    state.gs13,
+                    state.w2_packed,
+                    state.gs2,
+                    out[m0:m1],
+                    pws.recv,
+                    pws.xt,
+                    pws.h,
+                    pws.maps,
+                    pws.rev,
+                    pws.ucnt,
+                    pws.ctr,
+                    pws.plan_buf,
+                    state.num_local_experts,
+                    pws.chunk,
+                )
+            else:
+                for dm0 in range(m0, m1, state.max_chunk_m):
+                    dm1 = min(dm0 + state.max_chunk_m, m1)
+                    state.decode_mod.run(
+                        x[dm0:dm1],
+                        ids[dm0:dm1],
+                        tw[dm0:dm1],
+                        state.w13_packed,
+                        state.gs13,
+                        state.w2_packed,
+                        state.gs2,
+                        out[dm0:dm1],
+                        ws,
+                        ctr,
+                        state.num_local_experts,
+                    )
+        return out
 
     if M <= state.max_chunk_m:
         state.decode_mod.run(

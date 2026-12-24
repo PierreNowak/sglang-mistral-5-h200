@@ -1,5 +1,5 @@
-"""GPU unit tests for SM90 persistent W4A16 MXFP4 fused MoE decode kernel,
-M=0 Attn-DP idle safety, chunked batching, CUDA graph replay, in-place layer
+"""GPU unit tests for SM90 persistent W4A16 MXFP4 fused MoE kernel (decode +
+2-CTA prefill), M=0 Attn-DP idle safety, CUDA graph replay, in-place layer
 preparation, and layer-gating invariants."""
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import torch
 from sglang.kernels.ops.moe.sm90_mxfp4_w4a16_moe import (
     Sm90Mxfp4XdecLayerState,
     _load_decode_module,
+    _load_prefill_module,
     can_use_sm90_mxfp4_xdec,
     pack_mxfp4_weights,
     prepare_sm90_mxfp4_xdec_layer,
@@ -22,7 +23,7 @@ from sglang.kernels.ops.moe.sm90_mxfp4_w4a16_moe import (
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=180, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=300, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
 
 def _dequant_mxfp4_ref(packed_u8: torch.Tensor, sf_u8: torch.Tensor) -> torch.Tensor:
@@ -142,6 +143,7 @@ class TestSm90Mxfp4W4A16Moe(CustomTestCase):
         w2_p, gs2 = pack_mxfp4_weights(weight_u8=w2_u8, scale_u8=w2_s)
         expert_cap, max_chunk_m = select_expert_cap(num_local_experts)
         decode_mod = _load_decode_module(hidden_size, intermediate_size, expert_cap)
+        prefill_mod = _load_prefill_module(hidden_size, intermediate_size, expert_cap)
         state = Sm90Mxfp4XdecLayerState(
             w13_packed=w1_p,
             gs13=gs1,
@@ -154,6 +156,7 @@ class TestSm90Mxfp4W4A16Moe(CustomTestCase):
             max_chunk_m=max_chunk_m,
             top_k=10,
             decode_mod=decode_mod,
+            prefill_mod=prefill_mod,
         )
 
         for m in batch_sizes:
@@ -209,11 +212,11 @@ class TestSm90Mxfp4W4A16Moe(CustomTestCase):
             self.assertGreater(cos, 0.9999, f"m={m}: cos={cos} rel={rel}")
             self.assertLess(rel, 0.015, f"m={m}: cos={cos} rel={rel}")
 
-    def test_nano_shape_decode_and_chunked(self):
-        self._run_shape(768, 4096, 512, [0, 1, 4, 16, 17, 64, 600])
+    def test_nano_shape_decode_chunked_and_prefill(self):
+        self._run_shape(768, 4096, 512, [0, 1, 4, 16, 17, 64, 600, 1024])
 
-    def test_flash_shape_decode(self):
-        self._run_shape(1536, 7168, 64, [0, 1, 4, 16, 17, 64])
+    def test_flash_shape_decode_and_prefill(self):
+        self._run_shape(1536, 7168, 64, [0, 1, 4, 16, 17, 64, 1024])
 
     def test_decode_cuda_graph_capture_and_replay(self):
         if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (
@@ -415,6 +418,124 @@ class TestSm90Mxfp4W4A16Moe(CustomTestCase):
         layer.w13_weight = torch.empty((1,), dtype=torch.bfloat16, device=device)
         self.assertFalse(check_gate())
         layer.w13_weight = saved_w13
+
+    def test_prefill_workspace_fixed_no_realloc_and_cg_bypass(self):
+        from sglang.kernels.ops.moe import sm90_mxfp4_w4a16_moe as mod
+
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (
+            9,
+            0,
+        ):
+            self.skipTest("Requires Hopper SM90 GPU")
+
+        device = torch.device("cuda")
+        H, I, E, K = 768, 4096, 16, 4
+        torch.manual_seed(1)
+        w1_u8 = torch.randint(0, 256, (E, I, H // 2), dtype=torch.uint8, device=device)
+        w1_s = torch.randint(
+            118, 128, (E, I, H // 32), dtype=torch.uint8, device=device
+        )
+        w2_u8 = torch.randint(0, 256, (E, H, I // 2), dtype=torch.uint8, device=device)
+        w2_s = torch.randint(
+            118, 128, (E, H, I // 32), dtype=torch.uint8, device=device
+        )
+        w1_p, gs1 = pack_mxfp4_weights(
+            weight_u8=w1_u8, scale_u8=w1_s, permute_g1_slab=True
+        )
+        w2_p, gs2 = pack_mxfp4_weights(weight_u8=w2_u8, scale_u8=w2_s)
+        expert_cap, max_chunk_m = select_expert_cap(E)
+        decode_mod = _load_decode_module(H, I, expert_cap)
+        prefill_mod = _load_prefill_module(H, I, expert_cap)
+        state = Sm90Mxfp4XdecLayerState(
+            w13_packed=w1_p,
+            gs13=gs1,
+            w2_packed=w2_p,
+            gs2=gs2,
+            num_local_experts=E,
+            hidden_size=H,
+            intermediate_size=I,
+            expert_cap=expert_cap,
+            max_chunk_m=max_chunk_m,
+            top_k=K,
+            decode_mod=decode_mod,
+            prefill_mod=prefill_mod,
+        )
+        decode_only_state = Sm90Mxfp4XdecLayerState(
+            w13_packed=w1_p,
+            gs13=gs1,
+            w2_packed=w2_p,
+            gs2=gs2,
+            num_local_experts=E,
+            hidden_size=H,
+            intermediate_size=I,
+            expert_cap=expert_cap,
+            max_chunk_m=max_chunk_m,
+            top_k=K,
+            decode_mod=decode_mod,
+        )
+        ws_before = mod._get_prefill_workspace(
+            device=device,
+            prefill_mod=prefill_mod,
+            hidden_size=H,
+            intermediate_size=I,
+            expert_cap=expert_cap,
+            top_k=K,
+            num_global_experts=state.num_global_experts,
+        )
+        dev_idx = (
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
+        key = (dev_idx, H, I, expert_cap, K, state.num_global_experts)
+        ws_ptrs_before = tuple(
+            t.data_ptr() for t in ws_before if isinstance(t, torch.Tensor)
+        )
+
+        # M > _PREFILL_MAX_M (8192 + 128 = 8320): must chunk without reallocating
+        # or replacing the cached prefill workspace, and match decode numerically.
+        M = mod._PREFILL_MAX_M + 128
+        x = torch.randn(M, H, device=device, dtype=torch.bfloat16) * 0.2
+        ids = torch.rand(M, E, device=device).topk(K, dim=-1).indices.to(torch.int32)
+        tw = torch.softmax(torch.randn(M, K, device=device, dtype=torch.float32), -1)
+        out = run_sm90_mxfp4_xdec_moe(
+            state=state, hidden_states=x, topk_ids=ids, topk_weights=tw
+        )
+        ref_dec = run_sm90_mxfp4_xdec_moe(
+            state=decode_only_state, hidden_states=x, topk_ids=ids, topk_weights=tw
+        )
+        cos = torch.nn.functional.cosine_similarity(
+            out.float().flatten(), ref_dec.float().flatten(), dim=0
+        ).item()
+        self.assertGreater(cos, 0.9999, f"chunked prefill M={M}: cos={cos}")
+        self.assertIs(mod._PREFILL_WS_CACHE[key], ws_before)
+        ws_ptrs_after = tuple(
+            t.data_ptr()
+            for t in mod._PREFILL_WS_CACHE[key]
+            if isinstance(t, torch.Tensor)
+        )
+        self.assertEqual(ws_ptrs_before, ws_ptrs_after)
+
+        # Under CUDA graph capture with M >= prefill_min_m (2048 >= 1025), 2-CTA
+        # prefill must be bypassed cleanly into decode without touching prefill workspace.
+        M_cg = 2048
+        self.assertGreaterEqual(M_cg, state.prefill_min_m)
+        with (
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=True),
+            patch.object(
+                mod,
+                "_get_prefill_workspace",
+                side_effect=AssertionError("must bypass prefill under CG capture"),
+            ),
+        ):
+            out_cg = run_sm90_mxfp4_xdec_moe(
+                state=state,
+                hidden_states=x[:M_cg],
+                topk_ids=ids[:M_cg],
+                topk_weights=tw[:M_cg],
+            )
+        cos_cg = torch.nn.functional.cosine_similarity(
+            out_cg.float().flatten(), ref_dec[:M_cg].float().flatten(), dim=0
+        ).item()
+        self.assertGreater(cos_cg, 0.99999, f"cg bypass M={M_cg}: cos={cos_cg}")
 
 
 if __name__ == "__main__":
