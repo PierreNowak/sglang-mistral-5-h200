@@ -1198,6 +1198,9 @@ class Envs:
     # self-contained CUDA JIT path with no FlashInfer dependency (<= 256 tokens ->
     # mxfp4_decode_moe, 257..65536 tokens -> mxfp4_prefill_moe).
     SGLANG_USE_CUDA_MXFP4_PREFILL_MOE = EnvBool(False)
+    # SM90 (Hopper) persistent W4A16 MXFP4 fused MoE kernel (non-gated unary
+    # soft-clamped ReLU^2 routed experts; persistent decode).
+    SGLANG_USE_SM90_MXFP4_W4A16_MOE = EnvBool(False)
     # Manual MoE input row limit (EPv1 and EPv2); 0 leaves it to SGLANG_MORI_RECV_BOUND.
     SGLANG_MORI_MOE_MAX_INPUT_TOKENS = EnvInt(0)
 
